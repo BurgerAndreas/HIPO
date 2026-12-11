@@ -7,9 +7,9 @@ from typing import Any, Sequence
 import torch
 
 from .backend import (
+    DEFAULT_HIP_ORB_FILENAME,
+    DEFAULT_HIP_REPO,
     DEFAULT_HIP_UMA_FILENAME,
-    DEFAULT_HIP_UMA_REPO,
-    DEFAULT_HIP_UMA_SHA256,
     AnalyticBackend,
     Batch,
     ChunkedBackend,
@@ -65,9 +65,9 @@ __all__ = [
     "AnalyticBackend",
     "Batch",
     "ChunkedBackend",
+    "DEFAULT_HIP_ORB_FILENAME",
+    "DEFAULT_HIP_REPO",
     "DEFAULT_HIP_UMA_FILENAME",
-    "DEFAULT_HIP_UMA_REPO",
-    "DEFAULT_HIP_UMA_SHA256",
     "EvaluationStats",
     "HIPOrbBackend",
     "HIPUMABackend",

@@ -540,3 +540,21 @@ def test_chunked_backend_limits_and_hip_adapters(monkeypatch):
     torch.testing.assert_close(h_orb[1, :9, :9], 3.0 * torch.eye(9, dtype=torch.float64))
     assert not torch.any(h_orb[0, 6:, :])
     assert "ase" not in sys.modules
+
+    # Verify default HF checkpoint constants & HIPOrb head_config translation
+    assert hipo.DEFAULT_HIP_REPO == "andreasburger/hip"
+    assert hipo.DEFAULT_HIP_UMA_FILENAME == "hip-uma/omol25/v2/hip-uma-v2-cut20-dft/checkpoint.pt"
+    assert hipo.DEFAULT_HIP_ORB_FILENAME == "hip-orb/omol25/v2/hip-orb-v2-dft/head.pt"
+    mapped = HIPOrbBackend._head_kwargs_from_config(
+        {
+            "latent_dim": 256,
+            "hidden": 512,
+            "cutoff": 12.0,
+            "extra_orb_round": True,
+            "extra_orb_initialization": "copy_final_processor",
+            "structural_asr": True,
+        }
+    )
+    assert "latent_dim" not in mapped and "extra_orb_initialization" not in mapped
+    assert mapped["orb_initialization"] == "pretrained"
+    assert mapped["hidden"] == 512 and mapped["cutoff"] == 12.0 and mapped["structural_asr"] is True

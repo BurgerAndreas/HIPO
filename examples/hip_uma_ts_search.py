@@ -1,18 +1,17 @@
-"""End-to-end GPU transition-state search with HIP-UMA (auto-downloaded from Hugging Face).
+"""End-to-end GPU transition-state search with HIP-UMA v2 or HIP-Orb v2 (auto-downloaded from HF).
 
 Runs a ragged batch of two classic reactions on GPU:
   1. HCN <-> HNC 1,2-hydrogen shift (3 atoms)
   2. H2CO <-> H2 + CO concerted molecular elimination (4 atoms)
 
-Prerequisites:
-  - Install `hip-uma` (https://github.com/BurgerAndreas/hip-uma) + `huggingface_hub`
-  - Authenticate with Hugging Face (`huggingface-cli login` or `HF_TOKEN=...`) with access
-    to `facebook/UMA` and `andreasburger/HIP-UMA-OMol25`, OR pass `--uma-checkpoint` and
-    `--hip-checkpoint` pointing to local `.pt` files.
+Default DFT-calibrated frozen-backbone checkpoints (0 E/F drift):
+  - HIP-UMA: andreasburger/hip :: hip-uma/omol25/v2/hip-uma-v2-cut20-dft/checkpoint.pt
+  - HIP-Orb: andreasburger/hip :: hip-orb/omol25/v2/hip-orb-v2-dft/head.pt
 
 Usage:
   python examples/hip_uma_ts_search.py
-  python examples/hip_uma_ts_search.py --uma-checkpoint /path/uma-s-1p2.pt --hip-checkpoint /path/hip.pt
+  python examples/hip_uma_ts_search.py --backend orb
+  python examples/hip_uma_ts_search.py --uma-checkpoint /path/uma-s-1p2.pt --hip-checkpoint /path/checkpoint.pt
 """
 
 from __future__ import annotations
@@ -53,21 +52,30 @@ def build_reactions():
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="HIP-UMA batched GPU TS search demo")
+    parser = argparse.ArgumentParser(description="HIP-UMA / HIP-Orb batched GPU TS search demo")
+    parser.add_argument("--backend", default="uma", choices=("uma", "orb"))
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--uma-checkpoint", default=None, help="Optional local path to uma-s-1p2.pt")
-    parser.add_argument("--hip-checkpoint", default=None, help="Optional local path to HIP-UMA checkpoint .pt")
+    parser.add_argument("--orb-weights", default=None, help="Optional local path to orbmol-v2 checkpoint")
+    parser.add_argument("--hip-checkpoint", default=None, help="Optional local path to HIP head checkpoint .pt")
     parser.add_argument("--hip-precision", default="fp16", choices=("fp32", "fp16", "bf16"))
     args = parser.parse_args()
 
     t0 = time.perf_counter()
-    backend = hipo.HIPUMABackend.from_pretrained(
-        device=args.device,
-        uma_checkpoint=args.uma_checkpoint,
-        hip_checkpoint=args.hip_checkpoint,
-        hip_precision=args.hip_precision,
-    )
-    print(f"Loaded HIP-UMA on {backend.device} in {time.perf_counter() - t0:.2f}s")
+    if args.backend == "uma":
+        backend = hipo.HIPUMABackend.from_pretrained(
+            device=args.device,
+            uma_checkpoint=args.uma_checkpoint,
+            hip_checkpoint=args.hip_checkpoint,
+            hip_precision=args.hip_precision,
+        )
+    else:
+        backend = hipo.HIPOrbBackend.from_pretrained(
+            device=args.device,
+            orb_weights=args.orb_weights,
+            head_checkpoint=args.hip_checkpoint,
+        )
+    print(f"Loaded HIP-{args.backend.upper()} on {backend.device} in {time.perf_counter() - t0:.2f}s")
 
     reactions = build_reactions()
     names = [r[0] for r in reactions]

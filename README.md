@@ -27,30 +27,36 @@ uv pip install -e ".[dev]"
 
 ## Loading HIP Models
 
-### HIP-UMA (auto-download from Hugging Face)
+### HIP-UMA (auto-download `hip-uma-v2-cut20-dft`)
 
-Install [`hip-uma`](https://github.com/BurgerAndreas/hip-uma) and `huggingface_hub`, log in with `huggingface-cli login` (or set `HF_TOKEN`) with access to [`facebook/UMA`](https://huggingface.co/facebook/UMA) and [`andreasburger/HIP-UMA-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-UMA-OMol25):
+Install [`hip-uma`](https://github.com/BurgerAndreas/hip-uma) and `huggingface_hub`, and log in with `huggingface-cli login` (or set `HF_TOKEN`) with access to [`facebook/UMA`](https://huggingface.co/facebook/UMA) and [`andreasburger/hip`](https://huggingface.co/andreasburger/hip):
 
 ```python
 import hipo
 
-# Auto-downloads UMA-S-1.2 + HIP-UMA checkpoint (step 4M, SHA-256 verified)
+# Auto-downloads frozen UMA-S-1.2 + hip-uma-v2-cut20-dft (0 E/F drift, DFT-calibrated)
 backend = hipo.HIPUMABackend.from_pretrained(device="cuda", hip_precision="fp16")
 
 # Or load explicit local checkpoint files:
 backend = hipo.HIPUMABackend.from_checkpoints(
     uma_checkpoint="/path/to/uma-s-1p2.pt",
-    hip_checkpoint="/path/to/hip-uma-omol25-step4000000-killarney.pt",
+    hip_checkpoint="/path/to/checkpoint.pt",
     device="cuda",
     hip_precision="fp16",
 )
 ```
 
-### HIP-Orb (native pure-PyTorch, zero ASE)
+### HIP-Orb (native pure-PyTorch, zero ASE, auto-download `hip-orb-v2-dft`)
 
-Install [`hip-orb`](https://github.com/BurgerAndreas/hip-orb), load your `HIPOrb` model, and wrap it directly:
+Install [`hip-orb`](https://github.com/BurgerAndreas/hip-orb) and `huggingface_hub`:
 
 ```python
+import hipo
+
+# Auto-downloads frozen OrbMol-v2 + hip-orb-v2-dft (0 E/F drift, DFT-calibrated)
+backend = hipo.HIPOrbBackend.from_pretrained(device="cuda")
+
+# Or wrap an already-loaded HIPOrb model:
 backend = hipo.HIPOrbBackend(hip_orb_model, device="cuda")
 ```
 
@@ -95,10 +101,11 @@ irc_res = hipo.verify_irc(
 ## Examples & Tests
 
 - [`examples/quickstart.py`](examples/quickstart.py) — zero-download analytic PES demo (runs in ~1 s on CPU or GPU).
-- [`examples/hip_uma_ts_search.py`](examples/hip_uma_ts_search.py) — full GPU workflow with auto-downloaded HIP-UMA on HCN ⇌ HNC and H₂CO ⇌ H₂ + CO.
+- [`examples/hip_uma_ts_search.py`](examples/hip_uma_ts_search.py) — full GPU workflow with auto-downloaded `hip-uma-v2-cut20-dft` (or `--backend orb` for `hip-orb-v2-dft`) on HCN ⇌ HNC and H₂CO ⇌ H₂ + CO.
 
 ```bash
 pytest -v
 python examples/quickstart.py
-python examples/hip_uma_ts_search.py
+python examples/hip_uma_ts_search.py                # HIP-UMA v2 default
+python examples/hip_uma_ts_search.py --backend orb  # HIP-Orb v2 default
 ```

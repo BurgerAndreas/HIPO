@@ -17,9 +17,9 @@ import torch
 
 from .geom import atomic_masses_for
 
-DEFAULT_HIP_UMA_REPO = "andreasburger/HIP-UMA-OMol25"
-DEFAULT_HIP_UMA_FILENAME = "checkpoints/hip-uma-omol25-step4000000-killarney.pt"
-DEFAULT_HIP_UMA_SHA256 = "c442b19b9760373f2831c6a5ad675e72e173eb85cc6ae9062bbfd061ba23c876"
+DEFAULT_HIP_REPO = "andreasburger/hip"
+DEFAULT_HIP_UMA_FILENAME = "hip-uma/omol25/v2/hip-uma-v2-cut20-dft/checkpoint.pt"
+DEFAULT_HIP_ORB_FILENAME = "hip-orb/omol25/v2/hip-orb-v2-dft/head.pt"
 
 
 @dataclass
@@ -398,9 +398,9 @@ class HIPUMABackend(ChunkedBackend):
         device: str = "cuda",
         hip_checkpoint: str | Path | None = None,
         uma_checkpoint: str | Path | None = None,
-        hip_repo_id: str = DEFAULT_HIP_UMA_REPO,
+        hip_repo_id: str = DEFAULT_HIP_REPO,
         hip_filename: str = DEFAULT_HIP_UMA_FILENAME,
-        hip_repo_type: str = "dataset",
+        hip_repo_type: str = "model",
         revision: str | None = None,
         cache_dir: str | Path | None = None,
         expected_sha256: str | None = None,
@@ -410,11 +410,10 @@ class HIPUMABackend(ChunkedBackend):
         tf32: bool = True,
         **kwargs,
     ) -> HIPUMABackend:
-        """Load UMA-S-1.2 + HIP-UMA head, auto-downloading from Hugging Face if local paths are omitted.
+        """Load frozen UMA-S-1.2 + HIP-UMA v2 head (default: hip-uma-v2-cut20-dft, 0 E/F drift).
 
-        Requires Hugging Face access (`HF_TOKEN` or `huggingface-cli login`) to `facebook/UMA`
-        (unless `uma_checkpoint` is provided) and `andreasburger/HIP-UMA-OMol25`
-        (unless `hip_checkpoint` is provided).
+        Auto-downloads from Hugging Face (`facebook/UMA` and `andreasburger/hip`) unless
+        local `uma_checkpoint` / `hip_checkpoint` paths are passed.
         """
         from fairchem.core.calculate import pretrained_mlip
         from fairchem.core.frozen_hip.model import FrozenHIP, parameter_hash
@@ -434,8 +433,6 @@ class HIPUMABackend(ChunkedBackend):
                     cache_dir=str(cache_dir) if cache_dir is not None else None,
                 )
             )
-            if expected_sha256 is None and hip_repo_id == DEFAULT_HIP_UMA_REPO and hip_filename == DEFAULT_HIP_UMA_FILENAME:
-                expected_sha256 = DEFAULT_HIP_UMA_SHA256
         else:
             hip_path = Path(hip_checkpoint)
 
@@ -630,6 +627,73 @@ class HIPOrbBackend(ChunkedBackend):
     def __init__(self, hip_orb_model: Any, *, device: str | torch.device = "cuda", **kwargs):
         super().__init__(device=device, **kwargs)
         self.hip = getattr(hip_orb_model, "hip", hip_orb_model)
+
+    @staticmethod
+    def _head_kwargs_from_config(head_config: dict[str, Any]) -> dict[str, Any]:
+        """Map a saved `head_config` dict back to `HIPOrb.pretrained(...)` constructor kwargs."""
+        options = {k: v for k, v in head_config.items() if k not in {"latent_dim", "extra_orb_initialization"}}
+        if "extra_orb_initialization" in head_config:
+            init_mode = head_config["extra_orb_initialization"]
+            options["orb_initialization"] = "pretrained" if init_mode == "copy_final_processor" else "random"
+        return options
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        *,
+        device: str = "cuda",
+        head_checkpoint: str | Path | None = None,
+        orb_weights: str | Path | None = None,
+        hip_repo_id: str = DEFAULT_HIP_REPO,
+        hip_filename: str = DEFAULT_HIP_ORB_FILENAME,
+        hip_repo_type: str = "model",
+        revision: str | None = None,
+        cache_dir: str | Path | None = None,
+        expected_sha256: str | None = None,
+        precision: str = "float32-high",
+        **kwargs,
+    ) -> HIPOrbBackend:
+        """Load frozen OrbMol-v2 + HIP-Orb v2 head (default: hip-orb-v2-dft, 0 E/F drift).
+
+        Auto-downloads OrbMol-v2 and `andreasburger/hip` (`hip-orb/omol25/v2/hip-orb-v2-dft/head.pt`)
+        unless local `orb_weights` / `head_checkpoint` paths are provided.
+        """
+        from hip_orb.model import HIPOrb
+
+        if head_checkpoint is None:
+            from huggingface_hub import hf_hub_download
+
+            head_path = Path(
+                hf_hub_download(
+                    repo_id=hip_repo_id,
+                    filename=hip_filename,
+                    repo_type=hip_repo_type,
+                    revision=revision,
+                    cache_dir=str(cache_dir) if cache_dir is not None else None,
+                )
+            )
+        else:
+            head_path = Path(head_checkpoint)
+
+        if expected_sha256 is not None:
+            with head_path.open("rb") as fh:
+                digest = hashlib.file_digest(fh, "sha256").hexdigest()
+            if digest != expected_sha256:
+                raise ValueError(f"HIP-Orb checkpoint SHA-256 mismatch: expected {expected_sha256}, got {digest}")
+
+        saved = torch.load(head_path, map_location="cpu", weights_only=True)
+        head_kwargs = cls._head_kwargs_from_config(saved["head_config"])
+        model = HIPOrb.pretrained(
+            device=str(device),
+            precision=precision,
+            weights_path=str(orb_weights) if orb_weights is not None else None,
+            **head_kwargs,
+        )
+        if model.head.config != saved["head_config"]:
+            raise ValueError("HIP-Orb head architecture does not match checkpoint head_config")
+        model.head.load_state_dict(saved["head"], strict=True)
+        model.requires_grad_(False).eval()
+        return cls(model, device=device, **kwargs)
 
     def _to_graph(self, positions: torch.Tensor, rows: torch.Tensor, keys):
         """Construct Orb `AtomGraphs` directly on device from PyTorch tensors without ASE."""
