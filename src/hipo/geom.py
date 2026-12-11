@@ -1,0 +1,322 @@
+"""Pure-PyTorch batched Eckart projection, Hessian spectrum, Kabsch alignment, and bond graphs."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+# Exact SI-2019 conversion from eV / (amu * A^2) to cm^-1:
+# sqrt(e / (u * 1e-20)) / (2 * pi * c * 100)
+FREQ_CONV_CM1 = (
+    math.sqrt(1.602176634e-19 / (1.66053906660e-27 * 1e-20))
+    / (2.0 * math.pi * 29979245800.0)
+)
+_RIGID_RANK_TOL = 1e-10
+
+# Standard atomic weights (amu), Z = 0..118 (IUPAC / ASE convention).
+ATOMIC_MASSES: tuple[float, ...] = (
+    1.0, 1.008, 4.002602, 6.94, 9.0121831, 10.81, 12.011, 14.007, 15.999, 18.998403163,
+    20.1797, 22.98976928, 24.305, 26.9815385, 28.085, 30.973761998, 32.06, 35.45, 39.948,
+    39.0983, 40.078, 44.955908, 47.867, 50.9415, 51.9961, 54.938044, 55.845, 58.933194,
+    58.6934, 63.546, 65.38, 69.723, 72.630, 74.921595, 78.971, 79.904, 83.798, 85.4678,
+    87.62, 88.90584, 91.224, 92.90637, 95.95, 97.90721, 101.07, 102.90550, 106.42,
+    107.8682, 112.414, 114.818, 118.710, 121.760, 127.60, 126.90447, 131.293, 132.90545196,
+    137.327, 138.90547, 140.116, 140.90766, 144.242, 144.91276, 150.36, 151.964, 157.25,
+    158.92535, 162.500, 164.93033, 167.259, 168.93422, 173.054, 174.9668, 178.49,
+    180.94788, 183.84, 186.207, 190.23, 192.217, 195.084, 196.966569, 200.592, 204.38,
+    207.2, 208.98040, 208.98243, 209.98715, 222.01758, 223.01974, 226.02541, 227.02775,
+    232.0377, 231.03588, 238.02891, 237.04817, 244.06420, 243.06138, 247.07035, 247.07031,
+    251.07959, 252.0830, 257.09511, 258.09843, 259.1010, 266.1198, 267.1218, 268.1257,
+    269.1286, 270.1334, 277.1519, 278.1563, 281.1645, 282.1691, 285.1771, 286.1822,
+    289.1904, 290.1960, 293.2045, 294.2108, 294.2139,
+)
+
+# Covalent radii (Angstrom), Z = 0..118 (Cordero et al. / ASE convention).
+COVALENT_RADII: tuple[float, ...] = (
+    0.20, 0.31, 0.28, 1.28, 0.96, 0.84, 0.76, 0.71, 0.66, 0.57, 0.58, 1.66, 1.41, 1.21,
+    1.11, 1.07, 1.05, 1.02, 1.06, 2.03, 1.76, 1.70, 1.60, 1.53, 1.39, 1.39, 1.32, 1.26,
+    1.24, 1.32, 1.22, 1.22, 1.20, 1.19, 1.20, 1.20, 1.16, 2.20, 1.95, 1.90, 1.75, 1.64,
+    1.54, 1.47, 1.46, 1.42, 1.39, 1.45, 1.44, 1.42, 1.39, 1.39, 1.38, 1.39, 1.40, 2.44,
+    2.15, 2.07, 2.04, 2.03, 2.01, 1.99, 1.98, 1.98, 1.96, 1.94, 1.92, 1.92, 1.89, 1.90,
+    1.87, 1.87, 1.75, 1.70, 1.62, 1.51, 1.44, 1.41, 1.36, 1.36, 1.32, 1.45, 1.46, 1.48,
+    1.40, 1.50, 1.50, 2.60, 2.21, 2.15, 2.06, 2.00, 1.96, 1.90, 1.87, 1.80, 1.69, 1.66,
+    1.68, 1.65, 1.67, 1.73, 1.76, 1.61, 1.57, 1.49, 1.43, 1.41, 1.34, 1.29, 1.28, 1.21,
+    1.22, 1.36, 1.43, 1.62, 1.75, 1.65, 1.57,
+)
+
+
+def atomic_masses_for(numbers: torch.Tensor) -> torch.Tensor:
+    """Look up standard atomic masses (float64) on the same device as `numbers`."""
+    table = torch.tensor(ATOMIC_MASSES, dtype=torch.float64, device=numbers.device)
+    return table[numbers.clamp(0, len(ATOMIC_MASSES) - 1)]
+
+
+def covalent_radii_for(numbers: torch.Tensor) -> torch.Tensor:
+    """Look up covalent radii (float64, Angstrom) on the same device as `numbers`."""
+    table = torch.tensor(COVALENT_RADII, dtype=torch.float64, device=numbers.device)
+    return table[numbers.clamp(0, len(COVALENT_RADII) - 1)]
+
+
+def _rigid_span(rigid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Orthonormal projector onto the rigid-body span via pivoted reorthogonalized MGS."""
+    residual = rigid
+    basis: list[torch.Tensor] = []
+    norms: list[torch.Tensor] = []
+    cutoff = None
+    for _ in range(rigid.shape[-1]):
+        lengths = residual.norm(dim=1)
+        largest, pivot = lengths.max(dim=1)
+        if cutoff is None:
+            cutoff = _RIGID_RANK_TOL * largest[:, None]
+        column = residual.gather(2, pivot[:, None, None].expand(-1, rigid.shape[1], 1))
+        if basis:
+            prev = torch.cat(basis, dim=2)
+            column = column - prev @ (prev.mT @ column)
+        length = column.norm(dim=1)
+        q = (column / length[:, None].clamp_min(1e-30)).masked_fill(length[:, None] <= cutoff[:, None], 0.0)
+        basis.append(q)
+        norms.append(length)
+        residual = residual - q @ (q.mT @ residual)
+
+    lengths_all = torch.cat(norms, dim=1)
+    q_all = torch.cat(basis, dim=2)
+    span = q_all @ q_all.mT
+    rank = (lengths_all > cutoff).sum(dim=1)
+
+    # Exact SVD fallback only for nearly linear molecules near the rank cutoff.
+    near_cutoff = ((lengths_all > cutoff * 1e-4) & (lengths_all < cutoff * 100.0)).any(dim=1)
+    rows = near_cutoff.nonzero(as_tuple=True)[0]
+    if rows.numel():
+        u, s, _ = torch.linalg.svd(rigid.index_select(0, rows), full_matrices=False)
+        retained = s > _RIGID_RANK_TOL * s[:, :1]
+        u = u * retained[:, None]
+        span = span.index_copy(0, rows, u @ u.mT)
+        rank = rank.index_copy(0, rows, retained.sum(dim=1))
+    return span, rank
+
+
+def rigid_projector(
+    positions: torch.Tensor,
+    atom_mask: torch.Tensor,
+    *,
+    masses: torch.Tensor | None = None,
+    mass_weighted: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build batched Eckart internal-coordinate projectors for ragged molecules.
+
+    Returns (projector, valid_modes_mask, dof_mask).
+    """
+    xyz = positions.double()
+    if mass_weighted:
+        if masses is None:
+            raise ValueError("masses must be provided when mass_weighted=True")
+        weights = masses.double().clamp_min(1e-12).sqrt() * atom_mask
+    else:
+        weights = atom_mask.double()
+    mass_sq = weights.square()[..., None]
+    center = (xyz * mass_sq).sum(dim=1, keepdim=True) / mass_sq.sum(dim=1, keepdim=True).clamp_min(1e-12)
+    eye3 = torch.eye(3, dtype=xyz.dtype, device=xyz.device)
+    translation = weights[..., None, None] * eye3
+    rel = (xyz - center)[:, :, None, :]
+    rotation = torch.linalg.cross(eye3.expand(*rel.shape[:2], 3, 3), rel).mT * weights[..., None, None]
+    blocks = [b.flatten(1, 2) for b in (translation, rotation)]
+    rigid = torch.cat([b / b.norm(dim=(1, 2), keepdim=True).clamp_min(1e-30) for b in blocks], dim=-1)
+    span, rank = _rigid_span(rigid)
+    dof_mask = atom_mask.repeat_interleave(3, dim=1)
+    proj = torch.diag_embed(dof_mask.double()) - span
+    n_internal = dof_mask.sum(dim=1) - rank
+    valid = torch.arange(proj.shape[1], device=proj.device)[None, :] < n_internal[:, None]
+    return 0.5 * (proj + proj.mT), valid, dof_mask
+
+
+def project_and_lift(
+    hessians: torch.Tensor,
+    projector: torch.Tensor,
+    *,
+    masses: torch.Tensor | None = None,
+    mass_weighted: bool = False,
+    eigh_fp32: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Project Hessians onto the internal subspace, lift nullspace above the spectrum, and diagonalize."""
+    h = 0.5 * (hessians.double() + hessians.double().mT)
+    if mass_weighted:
+        if masses is None:
+            raise ValueError("masses must be provided when mass_weighted=True")
+        inv_sqrt_m = masses.double().clamp_min(1e-12).rsqrt().repeat_interleave(3, dim=1)
+        h = h * inv_sqrt_m[:, :, None] * inv_sqrt_m[:, None, :]
+    p = projector.double()
+    h = p @ h @ p
+    if eigh_fp32 is None:
+        eigh_fp32 = h.device.type == "cuda"
+    norm = h.norm(dim=(1, 2))
+    if eigh_fp32:
+        bound = torch.minimum(norm, h.abs().sum(dim=-1).amax(dim=-1))
+        shift = 1.1 * bound.clamp_min(1e-6)
+    else:
+        shift = 2.0 * norm + 100.0
+    eye = torch.eye(h.shape[-1], device=h.device, dtype=h.dtype)
+    h = h + shift[:, None, None] * (eye - p)
+    h = 0.5 * (h + h.mT)
+    values, vectors = torch.linalg.eigh(h.float() if eigh_fp32 else h)
+    return values.double(), vectors.double()
+
+
+def mass_weighted_frequencies(
+    positions: torch.Tensor,
+    atom_mask: torch.Tensor,
+    masses: torch.Tensor,
+    hessians: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute signed harmonic frequencies (cm^-1, negative = imaginary) and Cartesian modes.
+
+    Returns (freqs_cm1, mw_eigvecs, valid_mask, cart_modes).
+    """
+    proj, valid, _ = rigid_projector(positions, atom_mask, masses=masses, mass_weighted=True)
+    eigvals, eigvecs = project_and_lift(hessians, proj, masses=masses, mass_weighted=True)
+    freqs = eigvals.sign() * eigvals.abs().sqrt() * FREQ_CONV_CM1
+    inv_sqrt_m = masses.double().clamp_min(1e-12).rsqrt().repeat_interleave(3, dim=1)
+    cart_modes = eigvecs * inv_sqrt_m[:, :, None]
+    return freqs.masked_fill(~valid, 0.0), eigvecs, valid, cart_modes
+
+
+def trust_damping(
+    numerator: torch.Tensor,
+    curvature: torch.Tensor,
+    radius: torch.Tensor,
+    low: torch.Tensor,
+    high: torch.Tensor,
+    iterations: int = 20,
+) -> torch.Tensor:
+    """Bisect per-row Levenberg-Marquardt damping so ||numerator / (curvature + d)|| <= radius."""
+    for _ in range(iterations):
+        mid = 0.5 * (low + high)
+        too_long = (numerator / (curvature + mid[:, None]).clamp_min(1e-30)).norm(dim=1) > radius
+        low = torch.where(too_long, mid, low)
+        high = torch.where(too_long, high, mid)
+    return high
+
+
+def min_interatomic_distances(positions: torch.Tensor, atom_mask: torch.Tensor) -> torch.Tensor:
+    """Minimum distinct-atom pairwise distance per molecule in a padded batch."""
+    valid = atom_mask[:, :, None] & atom_mask[:, None, :]
+    valid = valid & ~torch.eye(positions.shape[1], dtype=torch.bool, device=positions.device)[None]
+    return torch.cdist(positions, positions).masked_fill(~valid, torch.inf).amin(dim=(1, 2))
+
+
+def bound_step(
+    dx: torch.Tensor,
+    positions: torch.Tensor,
+    atom_mask: torch.Tensor,
+    radius: torch.Tensor,
+    *,
+    per_atom: bool = True,
+    min_interatomic_dist: float = 0.45,
+) -> torch.Tensor:
+    """Cap step magnitude and backtrack up to 3x if atoms would clash."""
+    dx_3d = dx.reshape_as(positions) * atom_mask[..., None]
+    dx_3d = torch.where(dx_3d.isfinite().all(dim=(1, 2))[:, None, None], dx_3d, 0.0)
+    norm = dx_3d.norm(dim=-1).amax(dim=-1) if per_atom else dx_3d.flatten(1).norm(dim=-1)
+    scale = (radius / norm.clamp_min(1e-12)).clamp_max(1.0)
+    dx_3d = dx_3d * scale[:, None, None]
+    for _ in range(3):
+        safe = min_interatomic_distances(positions + dx_3d, atom_mask) >= min_interatomic_dist
+        if bool(safe.all()):
+            return dx_3d
+        dx_3d = torch.where(safe[:, None, None], dx_3d, 0.5 * dx_3d)
+    safe = min_interatomic_distances(positions + dx_3d, atom_mask) >= min_interatomic_dist
+    return torch.where(safe[:, None, None], dx_3d, 0.0)
+
+
+def kabsch_align(mobile: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Align mobile `(N, 3)` onto target `(N, 3)` minimizing RMSD (pure PyTorch)."""
+    m = mobile.double()
+    t = target.double()
+    c_t = t.mean(dim=0, keepdim=True)
+    p = m - m.mean(dim=0, keepdim=True)
+    q = t - c_t
+    u, _, vh = torch.linalg.svd(p.T @ q)
+    sign = -1.0 if float(torch.linalg.det(vh.T @ u.T)) < 0.0 else 1.0
+    diag = torch.tensor([1.0, 1.0, sign], dtype=m.dtype, device=m.device)
+    rot = vh.T @ torch.diag(diag) @ u.T
+    return (p @ rot.T + c_t).to(mobile.dtype)
+
+
+def bond_adjacency(
+    numbers: torch.Tensor,
+    positions: torch.Tensor,
+    atom_mask: torch.Tensor,
+    *,
+    bond_scale: float = 1.2,
+    min_dist: float = 0.4,
+) -> torch.Tensor:
+    """Batched covalent bond adjacency tensor `(B, N, N)` (bool)."""
+    radii = covalent_radii_for(numbers)
+    dists = torch.cdist(positions.double(), positions.double())
+    valid = atom_mask[:, :, None] & atom_mask[:, None, :]
+    valid = valid & ~torch.eye(positions.shape[1], dtype=torch.bool, device=positions.device)[None]
+    cutoff = bond_scale * (radii[:, :, None] + radii[:, None, :])
+    return valid & (dists > min_dist) & (dists <= cutoff)
+
+
+def deduplicate(
+    numbers_list: list[torch.Tensor],
+    positions_list: list[torch.Tensor],
+    energies: torch.Tensor | list[float],
+    fmax_list: torch.Tensor | list[float] | None = None,
+    *,
+    energy_tol_eV: float = 0.005,
+    dist_max_tol_A: float = 0.05,
+    dist_mean_tol_A: float = 0.02,
+) -> list[list[int]]:
+    """Cluster duplicate structures by composition, energy window, and sorted element-pair distances.
+
+    Returns groups of indices sorted by energy, with each group ordered so the
+    lowest-fmax (or lowest-energy) representative is first.
+    """
+    e_vals = energies.detach().cpu().tolist() if torch.is_tensor(energies) else [float(v) for v in energies]
+    f_vals = (
+        fmax_list.detach().cpu().tolist()
+        if torch.is_tensor(fmax_list)
+        else ([float(v) for v in fmax_list] if fmax_list is not None else [0.0] * len(e_vals))
+    )
+
+    descriptors: list[torch.Tensor] = []
+    comp_keys: list[tuple[int, ...]] = []
+    for z, pos in zip(numbers_list, positions_list, strict=True):
+        z_cpu = torch.as_tensor(z, dtype=torch.long).cpu()
+        p_cpu = torch.as_tensor(pos, dtype=torch.float64).cpu()
+        comp_keys.append(tuple(sorted(z_cpu.tolist())))
+        n = len(z_cpu)
+        if n < 2:
+            descriptors.append(torch.empty(0, dtype=torch.float64))
+            continue
+        ia, ib = torch.triu_indices(n, n, offset=1)
+        d = (p_cpu[ia] - p_cpu[ib]).norm(dim=-1)
+        lo = torch.minimum(z_cpu[ia], z_cpu[ib])
+        hi = torch.maximum(z_cpu[ia], z_cpu[ib])
+        # Lexicographic sort by (min_Z, max_Z, distance)
+        order = sorted(range(len(d)), key=lambda k: (int(lo[k]), int(hi[k]), float(d[k])))
+        descriptors.append(d[order])
+
+    order_e = sorted((i for i, e in enumerate(e_vals) if math.isfinite(e)), key=lambda i: e_vals[i])
+    groups: list[list[int]] = []
+    for i in order_e:
+        for group in reversed(groups):
+            j = group[0]
+            if e_vals[i] - e_vals[j] > energy_tol_eV:
+                groups.append([i])
+                break
+            if comp_keys[i] == comp_keys[j]:
+                diff = (descriptors[i] - descriptors[j]).abs()
+                max_d = float(diff.max().item()) if diff.numel() else 0.0
+                mean_d = float(diff.mean().item()) if diff.numel() else 0.0
+                if max_d <= dist_max_tol_A and mean_d <= dist_mean_tol_A:
+                    group.append(i)
+                    break
+        else:
+            groups.append([i])
+
+    for group in groups:
+        group.sort(key=lambda idx: (f_vals[idx], e_vals[idx], idx))
+    return sorted(groups, key=lambda g: e_vals[g[0]])
