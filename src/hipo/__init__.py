@@ -7,13 +7,15 @@ from typing import Any, Sequence
 import torch
 
 from .backend import (
+    DEFAULT_HIP_UMA_FILENAME,
+    DEFAULT_HIP_UMA_REPO,
+    DEFAULT_HIP_UMA_SHA256,
     AnalyticBackend,
     Batch,
     ChunkedBackend,
     EvaluationStats,
     HIPOrbBackend,
     HIPUMABackend,
-    HIPV1Backend,
     PESBackend,
 )
 from .geom import (
@@ -63,10 +65,12 @@ __all__ = [
     "AnalyticBackend",
     "Batch",
     "ChunkedBackend",
+    "DEFAULT_HIP_UMA_FILENAME",
+    "DEFAULT_HIP_UMA_REPO",
+    "DEFAULT_HIP_UMA_SHA256",
     "EvaluationStats",
     "HIPOrbBackend",
     "HIPUMABackend",
-    "HIPV1Backend",
     "PESBackend",
     # Geometry & vibrational analysis
     "ATOMIC_MASSES",

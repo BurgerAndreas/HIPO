@@ -1,8 +1,8 @@
 # HIPO
 
-Minimal, pure-PyTorch GPU-batched Hessian optimization and transition-state search library for **HIP** (Hessian Interatomic Potentials: **HIP-UMA**, **HIP-Orb**, **HIP v1**, or any custom batched PyTorch model).
+Minimal, pure-PyTorch GPU-batched Hessian optimization and transition-state search library for **HIP** foundation models (**HIP-UMA** and **HIP-Orb**, or any custom batched PyTorch model).
 
-**Single dependency: `torch`** (no `ase`, `numpy`, `scipy`, `networkx`, `sella`, or `jax`).
+**Single dependency: `torch`** (zero `ase`, `numpy`, `scipy`, `networkx`, `sella`, or `jax` anywhere in the library).
 
 ## Algorithms
 
@@ -25,6 +25,37 @@ pip install -e .
 uv pip install -e ".[dev]"
 ```
 
+## Loading HIP Models
+
+### HIP-UMA (auto-download from Hugging Face)
+
+Install [`hip-uma`](https://github.com/BurgerAndreas/hip-uma) and `huggingface_hub`, log in with `huggingface-cli login` (or set `HF_TOKEN`) with access to [`facebook/UMA`](https://huggingface.co/facebook/UMA) and [`andreasburger/HIP-UMA-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-UMA-OMol25):
+
+```python
+import hipo
+
+# Auto-downloads UMA-S-1.2 + HIP-UMA checkpoint (step 4M, SHA-256 verified)
+backend = hipo.HIPUMABackend.from_pretrained(device="cuda", hip_precision="fp16")
+
+# Or load explicit local checkpoint files:
+backend = hipo.HIPUMABackend.from_checkpoints(
+    uma_checkpoint="/path/to/uma-s-1p2.pt",
+    hip_checkpoint="/path/to/hip-uma-omol25-step4000000-killarney.pt",
+    device="cuda",
+    hip_precision="fp16",
+)
+```
+
+### HIP-Orb (native pure-PyTorch, zero ASE)
+
+Install [`hip-orb`](https://github.com/BurgerAndreas/hip-orb), load your `HIPOrb` model, and wrap it directly:
+
+```python
+backend = hipo.HIPOrbBackend(hip_orb_model, device="cuda")
+```
+
+To wrap any other custom batched PyTorch model, subclass `hipo.ChunkedBackend` and implement `_eval_ef_chunk` and `_eval_hess_chunk`.
+
 ## Quickstart
 
 Structures are plain `(numbers, positions)` or `(numbers, positions, charge, spin)` tuples of PyTorch tensors/lists (default `charge=0, spin=1`). Duck-typed objects exposing `.numbers` and `.positions` (such as `ase.Atoms`) also work automatically without `hipo` importing `ase`.
@@ -33,39 +64,26 @@ Structures are plain `(numbers, positions)` or `(numbers, positions, charge, spi
 import torch
 import hipo
 
-# 1. Pick a HIP backend
-backend = hipo.HIPUMABackend.from_checkpoints(
-    uma_checkpoint="/path/to/uma-s-1p2.pt",
-    hip_checkpoint="/path/to/hip-uma.pt",
-    device="cuda",
-    hip_precision="fp16",
-)
-# Also available:
-#   hipo.HIPV1Backend(equiformer_torch_calc, device="cuda")
-#   hipo.HIPOrbBackend(hip_orb_model, device="cuda")
-#   Or subclass hipo.ChunkedBackend for any custom PyTorch model.
+backend = hipo.HIPUMABackend.from_pretrained(device="cuda")
 
-z = torch.tensor([7, 6, 8, 1])  # N, C, O, H
-r_pos = torch.tensor([[-1.225, 0.0, 0.0], [0.0, 0.78, 0.0], [1.225, 0.0, 0.0], [-0.55, -0.85, 0.0]])
-p_pos = torch.tensor([[-1.225, 0.0, 0.0], [0.0, 0.78, 0.0], [1.225, 0.0, 0.0], [ 0.55, -0.85, 0.0]])
+z = torch.tensor([1, 6, 7])  # H, C, N
+r_pos = torch.tensor([[-1.07, 0.0, 0.0], [0.0, 0.0, 0.0], [1.16, 0.0, 0.0]])
+p_pos = torch.tensor([[ 2.16, 0.0, 0.0], [0.0, 0.0, 0.0], [1.17, 0.0, 0.0]])
 
-# 2. Batched Hessian geometry optimization
-min_res = hipo.minimize(backend, [(z, r_pos), (z, p_pos)], fmax=0.03)
+# 1. Batched Hessian geometry optimization
+min_res = hipo.minimize(backend, [(z, r_pos), (z, p_pos)], fmax=0.02)
 r_opt, p_opt = min_res.geometries
 
-# 3. Double-ended Hessian NEB / climbing string + P-RFO polish
+# 2. Double-ended Hessian NEB / climbing string + P-RFO polish
 [neb_res] = hipo.neb_search(backend, [((z, r_opt), (z, p_opt))], n_images=5, string_steps=12, retain_hessians=True)
 
-# 4. Single-ended Hessian NEB (improvement over bare P-RFO from a minimum)
-direction = hipo.coordinate_direction(r_opt, stretches=[(0, 3)], contractions=[(2, 3)])
-se_results = hipo.single_ended_neb(backend, [(z, r_opt)], directions=[direction], retain_hessians=True)
-# Or omit `directions` to automatically probe +/- softest HIP modes:
-# se_results = hipo.single_ended_neb(backend, [(z, r_opt)], n_modes=2)
+# 3. Single-ended Hessian NEB (improvement over bare P-RFO from a minimum)
+se_results = hipo.single_ended_neb(backend, [(z, r_opt)], n_modes=2)
 
-# 5. Direct Restricted P-RFO from TS guesses
-sad_res = hipo.prfo_search(backend, [(z, ts_guess)], fmax=0.035)
+# 4. Direct Restricted P-RFO from TS guesses
+sad_res = hipo.prfo_search(backend, [(z, neb_res.ts_positions)], fmax=0.03)
 
-# 6. Batched two-sided Hessian IRC verification
+# 5. Batched two-sided Hessian IRC verification
 irc_res = hipo.verify_irc(
     backend,
     [(z, neb_res.ts_positions)],
@@ -74,9 +92,13 @@ irc_res = hipo.verify_irc(
 )
 ```
 
-## Run Tests & Example
+## Examples & Tests
+
+- [`examples/quickstart.py`](examples/quickstart.py) — zero-download analytic PES demo (runs in ~1 s on CPU or GPU).
+- [`examples/hip_uma_ts_search.py`](examples/hip_uma_ts_search.py) — full GPU workflow with auto-downloaded HIP-UMA on HCN ⇌ HNC and H₂CO ⇌ H₂ + CO.
 
 ```bash
 pytest -v
 python examples/quickstart.py
+python examples/hip_uma_ts_search.py
 ```

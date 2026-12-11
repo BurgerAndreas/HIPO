@@ -1,7 +1,8 @@
-"""Pure-PyTorch ragged molecular batches, OOM-safe chunking, and HIP model backends."""
+"""Pure-PyTorch ragged molecular batches, OOM-safe chunking, and HIP-UMA / HIP-Orb backends."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 from collections import OrderedDict
@@ -9,11 +10,16 @@ from copy import copy
 from dataclasses import asdict, dataclass, field
 from itertools import groupby
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Protocol, Sequence
 
 import torch
 
 from .geom import atomic_masses_for
+
+DEFAULT_HIP_UMA_REPO = "andreasburger/HIP-UMA-OMol25"
+DEFAULT_HIP_UMA_FILENAME = "checkpoints/hip-uma-omol25-step4000000-killarney.pt"
+DEFAULT_HIP_UMA_SHA256 = "c442b19b9760373f2831c6a5ad675e72e173eb85cc6ae9062bbfd061ba23c876"
 
 
 @dataclass
@@ -354,9 +360,10 @@ class AnalyticBackend(ChunkedBackend):
 
 
 class HIPUMABackend(ChunkedBackend):
-    """Pure-PyTorch GPU backend for HIP-UMA (FrozenHIP Hessian head + UMA teacher).
+    """Pure-PyTorch GPU backend for HIP-UMA (FrozenHIP Hessian head + UMA-S-1.2 teacher).
 
-    Builds Fairchem `AtomicData` templates directly from PyTorch tensors (no ASE).
+    Builds Fairchem `AtomicData` templates directly from PyTorch tensors (zero ASE).
+    Use `HIPUMABackend.from_pretrained(...)` to auto-download checkpoints from Hugging Face.
     """
 
     def __init__(
@@ -385,36 +392,67 @@ class HIPUMABackend(ChunkedBackend):
         self._batch_cache_size = max(1, int(batch_cache_size))
 
     @classmethod
-    def from_checkpoints(
+    def from_pretrained(
         cls,
-        uma_checkpoint: str | Path,
-        hip_checkpoint: str | Path,
         *,
         device: str = "cuda",
+        hip_checkpoint: str | Path | None = None,
+        uma_checkpoint: str | Path | None = None,
+        hip_repo_id: str = DEFAULT_HIP_UMA_REPO,
+        hip_filename: str = DEFAULT_HIP_UMA_FILENAME,
+        hip_repo_type: str = "dataset",
+        revision: str | None = None,
+        cache_dir: str | Path | None = None,
+        expected_sha256: str | None = None,
         hip_precision: str = "fp16",
         ef_precision: str = "fp32",
         activation_checkpointing: bool = False,
         tf32: bool = True,
         **kwargs,
     ) -> HIPUMABackend:
-        """Load UMA teacher + FrozenHIP head directly from local checkpoint files."""
-        from types import SimpleNamespace
+        """Load UMA-S-1.2 + HIP-UMA head, auto-downloading from Hugging Face if local paths are omitted.
 
+        Requires Hugging Face access (`HF_TOKEN` or `huggingface-cli login`) to `facebook/UMA`
+        (unless `uma_checkpoint` is provided) and `andreasburger/HIP-UMA-OMol25`
+        (unless `hip_checkpoint` is provided).
+        """
         from fairchem.core.calculate import pretrained_mlip
         from fairchem.core.frozen_hip.model import FrozenHIP, parameter_hash
         from fairchem.core.frozen_hip.readout import enable_projected_readout
         from fairchem.core.frozen_hip.so2 import enable_block_so2
         from fairchem.core.units.mlip_unit import InferenceSettings
 
-        teacher_path = Path(uma_checkpoint)
-        hip_path = Path(hip_checkpoint)
-        os.environ["HIP_UMA_BACKBONE_PATH"] = str(teacher_path)
+        if hip_checkpoint is None:
+            from huggingface_hub import hf_hub_download
+
+            hip_path = Path(
+                hf_hub_download(
+                    repo_id=hip_repo_id,
+                    filename=hip_filename,
+                    repo_type=hip_repo_type,
+                    revision=revision,
+                    cache_dir=str(cache_dir) if cache_dir is not None else None,
+                )
+            )
+            if expected_sha256 is None and hip_repo_id == DEFAULT_HIP_UMA_REPO and hip_filename == DEFAULT_HIP_UMA_FILENAME:
+                expected_sha256 = DEFAULT_HIP_UMA_SHA256
+        else:
+            hip_path = Path(hip_checkpoint)
+
+        if expected_sha256 is not None:
+            with hip_path.open("rb") as fh:
+                digest = hashlib.file_digest(fh, "sha256").hexdigest()
+            if digest != expected_sha256:
+                raise ValueError(f"HIP-UMA checkpoint SHA-256 mismatch: expected {expected_sha256}, got {digest}")
+
+        prev_env = os.environ.get("HIP_UMA_BACKBONE_PATH")
         original = pretrained_mlip.pretrained_checkpoint_path_from_name
-
-        def _local(name):
-            return str(teacher_path) if name == "uma-s-1p2" else original(name)
-
-        pretrained_mlip.pretrained_checkpoint_path_from_name = _local
+        if uma_checkpoint is not None:
+            teacher_path = str(Path(uma_checkpoint))
+            os.environ["HIP_UMA_BACKBONE_PATH"] = teacher_path
+            pretrained_mlip.pretrained_checkpoint_path_from_name = (
+                lambda name: teacher_path if name == "uma-s-1p2" else original(name)
+            )
         try:
             settings = InferenceSettings(
                 predict_untrained_forces={"omol"},
@@ -422,18 +460,34 @@ class HIPUMABackend(ChunkedBackend):
                 tf32=tf32,
             )
             predictor = pretrained_mlip.get_predict_unit("uma-s-1p2", device=device, inference_settings=settings)
+            saved = torch.load(hip_path, map_location="cpu", weights_only=False)
+            hip_kwargs: dict[str, Any] = {
+                "layers": saved["head_layers"],
+                "head_width_multiplier": saved["head_width_multiplier"],
+                "backbone_graph_version": 2,
+                "head_experts": saved.get("head_experts", 0),
+                "head_charge_spin": saved.get("head_charge_spin", False),
+            }
+            for opt_key in (
+                "head_charge_spin_mode",
+                "head_charge_spin_gain_scale",
+                "head_message_cutoff",
+                "head_readout_cutoff",
+                "head_readout_radial",
+                "head_readout_envelope_scale",
+                "head_structural_asr",
+            ):
+                if opt_key in saved and saved[opt_key] is not None:
+                    hip_kwargs[opt_key] = saved[opt_key]
+            hip = FrozenHIP(device, **hip_kwargs)
         finally:
             pretrained_mlip.pretrained_checkpoint_path_from_name = original
+            if uma_checkpoint is not None:
+                if prev_env is None:
+                    os.environ.pop("HIP_UMA_BACKBONE_PATH", None)
+                else:
+                    os.environ["HIP_UMA_BACKBONE_PATH"] = prev_env
 
-        saved = torch.load(hip_path, map_location="cpu", weights_only=False)
-        hip = FrozenHIP(
-            device,
-            layers=saved["head_layers"],
-            head_width_multiplier=saved["head_width_multiplier"],
-            backbone_graph_version=2,
-            head_experts=saved["head_experts"],
-            head_charge_spin=saved["head_charge_spin"],
-        )
         teacher = getattr(predictor.model, "module", predictor.model)
         if "backbone_sha256" in saved:
             for backbone in (teacher.backbone, hip.backbone):
@@ -448,6 +502,31 @@ class HIPUMABackend(ChunkedBackend):
 
         bundle = SimpleNamespace(predictor=predictor, hip=hip, device=device, backbone_precision=hip_precision)
         return cls(bundle, device=device, hip_precision=hip_precision, ef_precision=ef_precision, **kwargs)
+
+    @classmethod
+    def from_checkpoints(
+        cls,
+        uma_checkpoint: str | Path,
+        hip_checkpoint: str | Path,
+        *,
+        device: str = "cuda",
+        hip_precision: str = "fp16",
+        ef_precision: str = "fp32",
+        activation_checkpointing: bool = False,
+        tf32: bool = True,
+        **kwargs,
+    ) -> HIPUMABackend:
+        """Convenience alias to load UMA + HIP-UMA from explicit local checkpoint files."""
+        return cls.from_pretrained(
+            device=device,
+            uma_checkpoint=uma_checkpoint,
+            hip_checkpoint=hip_checkpoint,
+            hip_precision=hip_precision,
+            ef_precision=ef_precision,
+            activation_checkpointing=activation_checkpointing,
+            tf32=tf32,
+            **kwargs,
+        )
 
     def _atomic_template_for(self, key):
         if key not in self._atomic_cache:
@@ -545,82 +624,88 @@ class HIPUMABackend(ChunkedBackend):
         return hessians
 
 
-class HIPV1Backend(ChunkedBackend):
-    """Pure-PyTorch GPU backend for original HIP (EquiformerTorchCalculator / EquiformerV2)."""
-
-    def __init__(self, calculator_or_model: Any, *, device: str | torch.device | None = None, **kwargs):
-        potential = getattr(calculator_or_model, "potential", calculator_or_model)
-        inferred = device if device is not None else getattr(calculator_or_model, "device", "cuda")
-        super().__init__(device=inferred, **kwargs)
-        self.potential = potential.to(self.device).eval()
-
-    def _build_tg_batch(self, positions: torch.Tensor, rows: torch.Tensor, keys):
-        from nets.equiformer_v2.equiformer_v2_oc20 import center_batch_positions
-        from torch_geometric.data import Batch as TGBatch
-        from torch_geometric.data import Data as TGData
-
-        items, sizes = [], []
-        for row, (numbers, _q, _s) in zip(rows.tolist(), keys, strict=True):
-            n = len(numbers)
-            sizes.append(n)
-            z = torch.tensor(numbers, dtype=torch.long, device=self.device)
-            items.append(
-                TGData(
-                    pos=positions[row, :n].to(device=self.device, dtype=torch.float32),
-                    z=z,
-                    charges=z,
-                    natoms=torch.tensor([n], dtype=torch.long, device=self.device),
-                    cell=None,
-                    pbc=torch.tensor(False, dtype=torch.bool, device=self.device),
-                )
-            )
-        return center_batch_positions(TGBatch.from_data_list(items).to(self.device)), sizes
-
-    def _eval_ef_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
-        tg_batch, sizes = self._build_tg_batch(positions, rows, keys)
-        with torch.no_grad():
-            energy, forces_cat, _ = self.potential.forward(tg_batch, otf_graph=True, hessian=False)
-        energies = energy.detach().to(device=self.device, dtype=torch.float64).reshape(len(sizes))
-        width = max(sizes)
-        forces = energies.new_zeros((len(sizes), width, 3))
-        for i, (f_i, n) in enumerate(zip(forces_cat.detach().split(sizes), sizes, strict=True)):
-            forces[i, :n] = f_i.to(forces)
-        return energies, forces
-
-    def _eval_hess_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
-        tg_batch, sizes = self._build_tg_batch(positions, rows, keys)
-        with torch.no_grad():
-            _, _, out = self.potential.forward(tg_batch, otf_graph=True, hessian=True)
-        flat = out["hessian"].detach().reshape(-1)
-        dims = [3 * n for n in sizes]
-        width = max(dims)
-        hessians = flat.new_zeros((len(sizes), width, width), dtype=torch.float64)
-        offset = 0
-        for i, d in enumerate(dims):
-            size = d * d
-            h = flat[offset : offset + size].reshape(d, d).to(hessians)
-            hessians[i, :d, :d] = 0.5 * (h + h.mT)
-            offset += size
-        return hessians
-
-
 class HIPOrbBackend(ChunkedBackend):
-    """GPU backend for HIP-Orb (HIPOrb head on frozen OrbMol-v2; uses orb_models' adapter)."""
+    """Native pure-PyTorch GPU backend for HIP-Orb (HIPOrb head on frozen OrbMol-v2, zero ASE)."""
 
     def __init__(self, hip_orb_model: Any, *, device: str | torch.device = "cuda", **kwargs):
         super().__init__(device=device, **kwargs)
         self.hip = getattr(hip_orb_model, "hip", hip_orb_model)
 
     def _to_graph(self, positions: torch.Tensor, rows: torch.Tensor, keys):
-        # orb_models' ForcefieldAdapter expects ASE Atoms; lazy-import only when HIPOrbBackend is used.
-        from ase import Atoms
+        """Construct Orb `AtomGraphs` directly on device from PyTorch tensors without ASE."""
+        from orb_models.common.atoms import graph_featurization as graph_feat
+        from orb_models.common.atoms.batch.graph_batch import AtomGraphs
 
-        pos_cpu = positions[rows].detach().cpu().tolist()
-        mols = [
-            Atoms(numbers=numbers, positions=pos_cpu[i][: len(numbers)], info={"charge": q, "spin": s})
-            for i, (numbers, q, s) in enumerate(keys)
-        ]
-        return self.hip.adapter.from_ase_atoms_list(mols, device=self.device), [len(k[0]) for k in keys]
+        dev = self.device
+        dtype = torch.get_default_dtype()
+        sizes = [len(k[0]) for k in keys]
+        b = len(sizes)
+        width = max(sizes)
+        flat_idx = torch.tensor(
+            [i * width + j for i, n in enumerate(sizes) for j in range(n)],
+            device=dev,
+            dtype=torch.long,
+        )
+        chunk_pos = positions[rows, :width].reshape(-1, 3)
+        pos_cat = (chunk_pos if len(chunk_pos) == len(flat_idx) else chunk_pos.index_select(0, flat_idx)).to(
+            device=dev, dtype=dtype
+        )
+        z_cat = torch.tensor([z for numbers, _, _ in keys for z in numbers], dtype=torch.long, device=dev)
+        n_node = torch.tensor(sizes, dtype=torch.long, device=dev)
+        batch_idx = torch.arange(b, dtype=torch.long, device=dev).repeat_interleave(n_node)
+        cells = torch.zeros((b, 3, 3), dtype=dtype, device=dev)
+        pbcs = torch.zeros((b, 3), dtype=torch.bool, device=dev)
+
+        radius = float(self.hip.adapter.radius)
+        max_nb = int(self.hip.adapter.max_num_neighbors)
+        max_nb_t = torch.full_like(n_node, fill_value=max_nb)
+
+        edge_index, edge_vectors, unit_shifts, n_edge = graph_feat.batch_compute_pbc_radius_graph(
+            positions=pos_cat.contiguous(),
+            cells=cells,
+            pbcs=pbcs,
+            radius=torch.tensor([radius], dtype=dtype, device=dev),
+            max_number_neighbors=max_nb_t,
+            n_node=n_node,
+            node_batch_index=batch_idx,
+            device=dev,
+        )
+
+        node_feats = {
+            "positions": pos_cat,
+            "atomic_numbers": z_cat,
+            "atomic_numbers_embedding": torch.nn.functional.one_hot(z_cat, num_classes=118).to(dtype=dtype),
+            "atom_identity": torch.cat([torch.arange(n, dtype=torch.long, device=dev) for n in sizes], dim=0),
+        }
+        edge_feats = {
+            "vectors": edge_vectors.to(dtype=dtype),
+            "unit_shifts": unit_shifts.to(dtype=dtype),
+        }
+        graph_feats = {
+            "cell": cells,
+            "pbc": pbcs,
+            "total_charge": torch.tensor([q for _, q, _ in keys], dtype=dtype, device=dev),
+            "spin_multiplicity": torch.tensor([s for _, _, s in keys], dtype=dtype, device=dev),
+        }
+        graph = AtomGraphs(
+            senders=edge_index[0].long(),
+            receivers=edge_index[1].long(),
+            n_node=n_node,
+            n_edge=n_edge,
+            node_features=node_feats,
+            edge_features=edge_feats,
+            system_features=graph_feats,
+            node_targets={},
+            edge_targets={},
+            system_targets={},
+            system_id=None,
+            fix_atoms=None,
+            tags=torch.zeros(len(z_cat), dtype=torch.long, device=dev),
+            radius=radius,
+            max_num_neighbors=max_nb_t,
+        )
+        graph._hip_known_molecular = True
+        return graph, sizes
 
     @torch.enable_grad()
     def _eval_ef_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):

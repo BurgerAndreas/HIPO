@@ -10,7 +10,7 @@ import pytest
 import torch
 
 import hipo
-from hipo.backend import AnalyticBackend, Batch, HIPUMABackend, HIPV1Backend
+from hipo.backend import AnalyticBackend, Batch, HIPOrbBackend, HIPUMABackend
 from hipo.geom import bond_adjacency, deduplicate, kabsch_align, project_and_lift, rigid_projector
 
 
@@ -473,10 +473,70 @@ def test_chunked_backend_limits_and_hip_adapters(monkeypatch):
     torch.testing.assert_close(h2[1, :9, :9], 3.0 * torch.eye(9, dtype=torch.float64))
     assert not torch.any(h2[0, 6:, :])
 
-    # Mock HIPV1Backend construction
-    class _FakeV1(torch.nn.Module):
-        def forward(self, batch, otf_graph=True, hessian=False):
-            return None
+    # Native zero-ASE HIPOrbBackend graph building & batched E/F + Hessian test
+    class _FakeAtomGraphs:
+        def __init__(self, **kw):
+            for k, v in kw.items():
+                setattr(self, k, v)
 
-    v1_backend = HIPV1Backend(SimpleNamespace(potential=_FakeV1(), device="cpu"))
-    assert v1_backend.device == torch.device("cpu")
+    def _fake_radius_graph(positions, cells, pbcs, radius, max_number_neighbors, n_node, node_batch_index, device):
+        # Connect each atom i to i+1 within the same molecule
+        senders, receivers, n_edges = [], [], []
+        offset = 0
+        for n in n_node.tolist():
+            s = [offset + i for i in range(n - 1)]
+            r = [offset + i + 1 for i in range(n - 1)]
+            senders.extend(s + r)
+            receivers.extend(r + s)
+            n_edges.append(2 * max(0, n - 1))
+            offset += n
+        ei = torch.tensor([senders, receivers], dtype=torch.long, device=device)
+        vecs = positions[ei[1]] - positions[ei[0]]
+        shifts = torch.zeros_like(vecs)
+        return ei, vecs, shifts, torch.tensor(n_edges, dtype=torch.long, device=device)
+
+    fake_orb_feat = SimpleNamespace(batch_compute_pbc_radius_graph=_fake_radius_graph)
+    fake_orb_batch = SimpleNamespace(AtomGraphs=_FakeAtomGraphs)
+    fake_hip_orb_graphs = SimpleNamespace(
+        canonical_message_graph=lambda g: g,
+        refresh_message_vectors=lambda g: g,
+    )
+    monkeypatch.setitem(sys.modules, "orb_models", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "orb_models.common", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "orb_models.common.atoms", SimpleNamespace(graph_featurization=fake_orb_feat))
+    monkeypatch.setitem(sys.modules, "orb_models.common.atoms.graph_featurization", fake_orb_feat)
+    monkeypatch.setitem(sys.modules, "orb_models.common.atoms.batch", SimpleNamespace(graph_batch=fake_orb_batch))
+    monkeypatch.setitem(sys.modules, "orb_models.common.atoms.batch.graph_batch", fake_orb_batch)
+    monkeypatch.setitem(sys.modules, "hip_orb", SimpleNamespace(graphs=fake_hip_orb_graphs))
+    monkeypatch.setitem(sys.modules, "hip_orb.graphs", fake_hip_orb_graphs)
+
+    class _FakeOrbBase:
+        energy_name = "energy"
+        grad_forces_name = "forces"
+
+        def predict(self, graph, split=False):
+            e = graph.n_node.to(torch.float32)
+            f = -graph.node_features["positions"].clone()
+            return {"energy": e, "forces": f}
+
+    class _FakeOrbHIP:
+        adapter = SimpleNamespace(radius=6.0, max_num_neighbors=20)
+        base = _FakeOrbBase()
+
+        def __call__(self, graph):
+            assert getattr(graph, "_hip_known_molecular", False)
+            assert graph.node_features["atomic_numbers_embedding"].shape == (int(graph.n_node.sum()), 118)
+            assert graph.system_features["total_charge"].tolist() == [0.0, 0.0]
+            assert graph.system_features["spin_multiplicity"].tolist() == [1.0, 1.0]
+            return [torch.eye(3 * int(n)) * float(n) for n in graph.n_node.tolist()]
+
+    orb_backend = HIPOrbBackend(_FakeOrbHIP(), device="cpu")
+    e_orb, f_orb = orb_backend.evaluate_energy_forces(b2, x2)
+    h_orb = orb_backend.evaluate_hessians(b2, x2)
+    assert e_orb.tolist() == [2.0, 3.0]
+    torch.testing.assert_close(f_orb[0, :2], -x2[0, :2], atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(f_orb[1, :3], -x2[1, :3], atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(h_orb[0, :6, :6], 2.0 * torch.eye(6, dtype=torch.float64))
+    torch.testing.assert_close(h_orb[1, :9, :9], 3.0 * torch.eye(9, dtype=torch.float64))
+    assert not torch.any(h_orb[0, 6:, :])
+    assert "ase" not in sys.modules
