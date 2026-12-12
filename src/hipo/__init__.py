@@ -22,11 +22,13 @@ from .geom import (
     ATOMIC_MASSES,
     COVALENT_RADII,
     FREQ_CONV_CM1,
+    ThermoResult,
     bond_adjacency,
     deduplicate,
     kabsch_align,
     mass_weighted_frequencies,
     project_and_lift,
+    quasi_rrho_thermo,
     rigid_projector,
 )
 from .irc import IRCResult, verify_irc
@@ -60,6 +62,48 @@ def vibrational_frequencies(
     return [freqs[i, valid[i]].detach().clone() for i in range(batch.batch_size)], hessians
 
 
+@torch.no_grad()
+def thermochemistry(
+    backend: PESBackend,
+    structures: Sequence[Any],
+    *,
+    energies_eV: torch.Tensor | Sequence[float] | None = None,
+    hessians: torch.Tensor | None = None,
+    symmetry_numbers: torch.Tensor | int = 1,
+    temperature_K: float = 298.15,
+    pressure_Pa: float = 100_000.0,
+    reference_cm1: float = 100.0,
+    noise_cm1: float = 1.0,
+    default_charge: int = 0,
+    default_spin: int = 1,
+) -> ThermoResult:
+    """Compute batched GPU Grimme quasi-RRHO thermochemistry (ZPE, H, S, G) in one pass."""
+    batch, x0 = Batch.from_structures(
+        structures, device=backend.device, default_charge=default_charge, default_spin=default_spin
+    )
+    e = (
+        backend.evaluate_energy_forces(batch, x0)[0]
+        if energies_eV is None
+        else torch.as_tensor(energies_eV, device=backend.device, dtype=torch.float64).reshape(batch.batch_size)
+    )
+    h = backend.evaluate_hessians(batch, x0) if hessians is None else hessians.to(device=backend.device, dtype=torch.float64)
+    freqs, _, valid, _ = mass_weighted_frequencies(x0, batch.atom_mask, batch.masses, h)
+    return quasi_rrho_thermo(
+        x0,
+        batch.atom_mask,
+        batch.masses,
+        e,
+        freqs,
+        valid,
+        spins=batch.spins,
+        symmetry_numbers=symmetry_numbers,
+        temperature_K=temperature_K,
+        pressure_Pa=pressure_Pa,
+        reference_cm1=reference_cm1,
+        noise_cm1=noise_cm1,
+    )
+
+
 __all__ = [
     # Backends
     "AnalyticBackend",
@@ -76,12 +120,15 @@ __all__ = [
     "ATOMIC_MASSES",
     "COVALENT_RADII",
     "FREQ_CONV_CM1",
+    "ThermoResult",
     "bond_adjacency",
     "deduplicate",
     "kabsch_align",
     "mass_weighted_frequencies",
     "project_and_lift",
+    "quasi_rrho_thermo",
     "rigid_projector",
+    "thermochemistry",
     "vibrational_frequencies",
     # Geometry optimization & P-RFO saddle search
     "MinimizeResult",

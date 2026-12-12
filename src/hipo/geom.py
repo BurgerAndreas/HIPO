@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import torch
 
-# Exact SI-2019 conversion from eV / (amu * A^2) to cm^-1:
-# sqrt(e / (u * 1e-20)) / (2 * pi * c * 100)
-FREQ_CONV_CM1 = (
-    math.sqrt(1.602176634e-19 / (1.66053906660e-27 * 1e-20))
-    / (2.0 * math.pi * 29979245800.0)
-)
+# Exact SI-2019 physical constants.
+_EV_J = 1.602176634e-19
+_KB_J = 1.380649e-23
+_H_JS = 6.62607015e-34
+_C_MS = 299792458.0
+_AMU_KG = 1.66053906660e-27
+_KB_EV = _KB_J / _EV_J
+_INVCM_EV = (_H_JS * _C_MS * 100.0) / _EV_J
+
+# Conversion from eV / (amu * A^2) to cm^-1: sqrt(e / (u * 1e-20)) / (2 * pi * c * 100)
+FREQ_CONV_CM1 = math.sqrt(_EV_J / (_AMU_KG * 1e-20)) / (2.0 * math.pi * _C_MS * 100.0)
 _RIGID_RANK_TOL = 1e-10
 
 # Standard atomic weights (amu), Z = 0..118 (IUPAC / ASE convention).
@@ -320,3 +326,85 @@ def deduplicate(
     for group in groups:
         group.sort(key=lambda idx: (f_vals[idx], e_vals[idx], idx))
     return sorted(groups, key=lambda g: e_vals[g[0]])
+
+
+@dataclass
+class ThermoResult:
+    """Batched ideal-gas Grimme quasi-RRHO thermochemistry (energies in eV, entropies in eV/K)."""
+
+    energy_eV: torch.Tensor
+    zpe_eV: torch.Tensor
+    enthalpy_eV: torch.Tensor
+    entropy_rrho_eV_K: torch.Tensor
+    entropy_qrrho_eV_K: torch.Tensor
+    gibbs_rrho_eV: torch.Tensor
+    gibbs_qrrho_eV: torch.Tensor
+    n_imag: torch.Tensor
+
+
+@torch.no_grad()
+def quasi_rrho_thermo(
+    positions: torch.Tensor,
+    atom_mask: torch.Tensor,
+    masses: torch.Tensor,
+    energies_eV: torch.Tensor,
+    freqs_cm1: torch.Tensor,
+    valid_modes: torch.Tensor,
+    *,
+    spins: torch.Tensor | None = None,
+    symmetry_numbers: torch.Tensor | int = 1,
+    temperature_K: float = 298.15,
+    pressure_Pa: float = 100_000.0,
+    reference_cm1: float = 100.0,
+    noise_cm1: float = 1.0,
+) -> ThermoResult:
+    """Pure-PyTorch batched ideal-gas Grimme (2012) quasi-RRHO thermochemistry (Bav=1e-44 kg m^2)."""
+    xyz = positions.double()
+    m = masses.double() * atom_mask
+    e_elec = energies_eV.double()
+    b, dev, dt = len(xyz), xyz.device, torch.float64
+    t = float(temperature_K)
+    kbt_j, kbt_ev = _KB_J * t, _KB_EV * t
+
+    total_m = m.sum(dim=1)
+    com = (xyz * m[..., None]).sum(dim=1, keepdim=True) / total_m.clamp_min(1e-12)[:, None, None]
+    r = (xyz - com) * atom_mask[..., None]
+    eye3 = torch.eye(3, device=dev, dtype=dt)
+    inertia = (m * r.square().sum(dim=-1)).sum(dim=1)[:, None, None] * eye3 - torch.einsum("bi,bia,bic->bac", m, r, r)
+    mom = torch.linalg.eigvalsh(0.5 * (inertia + inertia.mT)).clamp_min(0.0) * (_AMU_KG * 1e-20)
+    n_atoms = atom_mask.sum(dim=1)
+    is_mono = n_atoms <= 1
+    is_lin = (~is_mono) & (mom[:, 0] < torch.maximum(mom[:, 2] * 1e-8, mom.new_full((b,), 1e-10 * _AMU_KG * 1e-20)))
+
+    sigma = torch.as_tensor(symmetry_numbers, device=dev, dtype=dt).expand(b)
+    mult = torch.ones(b, device=dev, dtype=dt) if spins is None else spins.double().clamp_min(1.0)
+    s_trans = _KB_EV * (2.5 + torch.log(((2.0 * math.pi * (total_m * _AMU_KG) * kbt_j / _H_JS**2) ** 1.5) * (kbt_j / pressure_Pa)))
+    rot_pref = 8.0 * math.pi**2 * kbt_j / _H_JS**2
+    s_rot_lin = _KB_EV * (1.0 + torch.log((rot_pref * mom[:, 2].clamp_min(1e-80)) / sigma))
+    s_rot_nl = _KB_EV * (1.5 + torch.log((math.sqrt(math.pi) * (mom.clamp_min(1e-80).prod(dim=1).sqrt()) / sigma) * (rot_pref**1.5)))
+    s_rot = torch.where(is_mono, 0.0, torch.where(is_lin, s_rot_lin, s_rot_nl))
+    h_tr = torch.where(is_mono, 2.5, torch.where(is_lin, 3.5, 4.0)) * kbt_ev
+    s_elec = _KB_EV * torch.log(mult)
+
+    stable = valid_modes & (freqs_cm1 > noise_cm1)
+    n_imag = (valid_modes & (freqs_cm1 < -noise_cm1)).sum(dim=1)
+    w_cm = freqs_cm1.double().clamp_min(1e-12)
+    eps_ev = w_cm * _INVCM_EV
+    x = eps_ev / kbt_ev
+    ex = torch.exp(-x)
+    omex = (-torch.expm1(-x)).clamp_min(1e-300)
+    zpe = (0.5 * eps_ev * stable).sum(dim=1)
+    h_vib = (eps_ev * ex / omex * stable).sum(dim=1)
+    s_harm = _KB_EV * (x * ex / omex - torch.log(omex))
+    nu_hz = w_cm * (_C_MS * 100.0)
+    mu = _H_JS / (8.0 * math.pi**2 * nu_hz)
+    mu_eff = (mu * 1e-44) / (mu + 1e-44)
+    s_rotor = _KB_EV * (0.5 + 0.5 * torch.log(8.0 * math.pi**3 * mu_eff * kbt_j / _H_JS**2))
+    weight = 1.0 / (1.0 + (reference_cm1 / w_cm) ** 4)
+    s_vib_rrho = (s_harm * stable).sum(dim=1)
+    s_vib_qrrho = ((weight * s_harm + (1.0 - weight) * s_rotor) * stable).sum(dim=1)
+
+    enthalpy = e_elec + zpe + h_tr + h_vib
+    s_rrho = s_trans + s_rot + s_elec + s_vib_rrho
+    s_qrrho = s_trans + s_rot + s_elec + s_vib_qrrho
+    return ThermoResult(e_elec, zpe, enthalpy, s_rrho, s_qrrho, enthalpy - t * s_rrho, enthalpy - t * s_qrrho, n_imag)

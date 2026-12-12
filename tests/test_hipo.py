@@ -398,11 +398,41 @@ def test_verify_irc_and_vibrational_frequencies():
     irc_co = hipo.verify_irc(d_backend, [ts_co], expected_endpoints=[(r_co, p_co)], fmax=1e-3)
     assert irc_co.distinct_basins == [True] and irc_co.connects_expected == [True]
 
-    # Vibrational frequencies
+    # Vibrational frequencies & batched Grimme quasi-RRHO thermochemistry
     freqs_list, hess = hipo.vibrational_frequencies(pt_backend, [r_pt, (r_pt[0], neb_pt.ts_positions)])
     assert hess.shape == (2, 12, 12)
     assert (freqs_list[0] > 0.0).all()
     assert freqs_list[1][0] < -100.0 and (freqs_list[1][1:] > 0.0).all()
+
+    th = hipo.thermochemistry(pt_backend, [r_pt, (r_pt[0], neb_pt.ts_positions)], hessians=hess)
+    assert th.n_imag.tolist() == [0, 1]
+    assert (th.zpe_eV > 0.0).all()
+    assert (th.enthalpy_eV > th.energy_eV + th.zpe_eV).all()
+    assert (th.gibbs_qrrho_eV < th.enthalpy_eV).all()
+    assert (th.entropy_qrrho_eV_K > 0.0).all()
+
+    # Check monatomic, linear, and nonlinear geometry handling + spin entropy R*ln(2S+1)
+    geom_batch, geom_x = Batch.from_structures(
+        [
+            ([1], [[0.0, 0.0, 0.0]], 0, 2),                                                # H radical (monatomic, doublet)
+            ([6, 8, 8], [[0.0, 0.0, -1.16], [0.0, 0.0, 0.0], [0.0, 0.0, 1.16]], 0, 1),    # CO2 (linear, singlet)
+            ([8, 1, 1], [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]], 0, 1),   # H2O (nonlinear, singlet)
+        ],
+        device="cpu",
+    )
+    freqs_mock = torch.zeros((3, 9), dtype=torch.float64)
+    valid_mock = torch.zeros((3, 9), dtype=torch.bool)
+    freqs_mock[1, :4] = torch.tensor([667.0, 667.0, 1333.0, 2349.0], dtype=torch.float64)
+    valid_mock[1, :4] = True
+    freqs_mock[2, :3] = torch.tensor([1595.0, 3657.0, 3756.0], dtype=torch.float64)
+    valid_mock[2, :3] = True
+    th_geom = hipo.quasi_rrho_thermo(
+        geom_x, geom_batch.atom_mask, geom_batch.masses, torch.zeros(3, dtype=torch.float64),
+        freqs_mock, valid_mock, spins=geom_batch.spins, symmetry_numbers=torch.tensor([1, 2, 2]),
+    )
+    assert th_geom.zpe_eV[0].item() == pytest.approx(0.0, abs=1e-12)
+    assert th_geom.enthalpy_eV[0].item() == pytest.approx(2.5 * 8.617333262e-5 * 298.15, abs=1e-6)
+    assert th_geom.gibbs_qrrho_eV.isfinite().all()
 
 
 # ---------------------------------------------------------------------------

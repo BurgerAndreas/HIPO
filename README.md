@@ -15,7 +15,7 @@ Everything runs vectorized on GPU across ragged batches of molecules with automa
 | **Double-Ended Hessian NEB** | `neb_search(...)` | GPU-batched IDPP initialization, Henkelman–Jónsson improved upwind tangents, 2nd-order Hessian-preconditioned perpendicular relaxation ($P_\perp = P_{\text{rigid}} - \hat{t}\hat{t}^\top$), 1D RFO climbing, arc-length redistribution, and P-RFO polish. |
 | **Single-Ended Hessian NEB** | `single_ended_neb(...)` | Single-ended improvement over bare P-RFO: grows a valley-following band outward from a reactant minimum (along a driving direction or $\pm$ softest HIP eigenvectors) with Hessian-preconditioned perpendicular relaxation until crossing a ridge, optimizes the climbing string, and polishes with P-RFO. |
 | **Batched Hessian IRC** | `verify_irc(...)` | Mass-weighted $\pm\varepsilon$ imaginary-mode launch, exact quadratic exponential-flow IRC predictor steps with HIP Hessians, monotonic Newton–Marquardt descent to both minima, and bond-graph connectivity check. |
-| **Frequencies & Deduplication** | `vibrational_frequencies(...)`, `deduplicate(...)` | Mass-weighted Eckart-projected harmonic frequencies ($\text{cm}^{-1}$) and permutation/$E(3)$-invariant clustering. |
+| **Frequencies & Thermo** | `vibrational_frequencies(...)`, `thermochemistry(...)`, `deduplicate(...)` | Mass-weighted Eckart-projected harmonic frequencies ($\text{cm}^{-1}$), batched Grimme quasi-RRHO thermochemistry ($ZPE, H, S, G$), and permutation/$E(3)$-invariant clustering. |
 
 ## Install
 
