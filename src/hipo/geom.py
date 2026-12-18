@@ -64,8 +64,8 @@ def covalent_radii_for(numbers: torch.Tensor) -> torch.Tensor:
     return table[numbers.clamp(0, len(COVALENT_RADII) - 1)]
 
 
-def _rigid_span(rigid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Orthonormal projector onto the rigid-body span via pivoted reorthogonalized MGS."""
+def _rigid_basis_cols(rigid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Orthonormal basis columns `(B, 3N, 6)` and ranks for the rigid-body span via pivoted MGS."""
     residual = rigid
     basis: list[torch.Tensor] = []
     norms: list[torch.Tensor] = []
@@ -87,7 +87,6 @@ def _rigid_span(rigid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
     lengths_all = torch.cat(norms, dim=1)
     q_all = torch.cat(basis, dim=2)
-    span = q_all @ q_all.mT
     rank = (lengths_all > cutoff).sum(dim=1)
 
     # Exact SVD fallback only for nearly linear molecules near the rank cutoff.
@@ -97,21 +96,22 @@ def _rigid_span(rigid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         u, s, _ = torch.linalg.svd(rigid.index_select(0, rows), full_matrices=False)
         retained = s > _RIGID_RANK_TOL * s[:, :1]
         u = u * retained[:, None]
-        span = span.index_copy(0, rows, u @ u.mT)
+        q_all = q_all.index_copy(0, rows, u)
         rank = rank.index_copy(0, rows, retained.sum(dim=1))
-    return span, rank
+    return q_all, rank
 
 
-def rigid_projector(
+def rigid_basis(
     positions: torch.Tensor,
     atom_mask: torch.Tensor,
     *,
     masses: torch.Tensor | None = None,
     mass_weighted: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build batched Eckart internal-coordinate projectors for ragged molecules.
+    """Build batched orthonormal rigid-body basis columns `(B, 3N, 6)` for ragged molecules.
 
-    Returns (projector, valid_modes_mask, dof_mask).
+    Returns (basis_u, valid_modes_mask, dof_mask). Use with `project_and_lift(..., basis_u=basis_u, dof_mask=dof_mask)`
+    for fast O(6 * d^2) Eckart projection instead of O(d^3) dense projector multiplication.
     """
     xyz = positions.double()
     if mass_weighted:
@@ -128,31 +128,69 @@ def rigid_projector(
     rotation = torch.linalg.cross(eye3.expand(*rel.shape[:2], 3, 3), rel).mT * weights[..., None, None]
     blocks = [b.flatten(1, 2) for b in (translation, rotation)]
     rigid = torch.cat([b / b.norm(dim=(1, 2), keepdim=True).clamp_min(1e-30) for b in blocks], dim=-1)
-    span, rank = _rigid_span(rigid)
+    q_all, rank = _rigid_basis_cols(rigid)
     dof_mask = atom_mask.repeat_interleave(3, dim=1)
-    proj = torch.diag_embed(dof_mask.double()) - span
     n_internal = dof_mask.sum(dim=1) - rank
-    valid = torch.arange(proj.shape[1], device=proj.device)[None, :] < n_internal[:, None]
+    valid = torch.arange(q_all.shape[1], device=q_all.device)[None, :] < n_internal[:, None]
+    return q_all, valid, dof_mask
+
+
+def rigid_projector(
+    positions: torch.Tensor,
+    atom_mask: torch.Tensor,
+    *,
+    masses: torch.Tensor | None = None,
+    mass_weighted: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build batched Eckart internal-coordinate projectors `(B, 3N, 3N)` for ragged molecules.
+
+    Returns (projector, valid_modes_mask, dof_mask).
+    """
+    basis_u, valid, dof_mask = rigid_basis(positions, atom_mask, masses=masses, mass_weighted=mass_weighted)
+    proj = torch.diag_embed(dof_mask.double()) - basis_u @ basis_u.mT
     return 0.5 * (proj + proj.mT), valid, dof_mask
 
 
 def project_and_lift(
     hessians: torch.Tensor,
-    projector: torch.Tensor,
+    projector: torch.Tensor | None = None,
     *,
+    basis_u: torch.Tensor | None = None,
+    dof_mask: torch.Tensor | None = None,
     masses: torch.Tensor | None = None,
     mass_weighted: bool = False,
     eigh_fp32: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Project Hessians onto the internal subspace, lift nullspace above the spectrum, and diagonalize."""
+    """Project Hessians onto the internal subspace, lift nullspace above the spectrum, and diagonalize.
+
+    Pass either `basis_u` (+ optional `dof_mask`) from `rigid_basis` for fast O(6 * d^2) low-rank
+    Eckart projection, or a dense `projector` `(B, 3N, 3N)` (e.g. perpendicular NEB projector).
+    """
+    if projector is None and basis_u is None:
+        raise ValueError("Provide either projector or basis_u")
     h = 0.5 * (hessians.double() + hessians.double().mT)
     if mass_weighted:
         if masses is None:
             raise ValueError("masses must be provided when mass_weighted=True")
         inv_sqrt_m = masses.double().clamp_min(1e-12).rsqrt().repeat_interleave(3, dim=1)
         h = h * inv_sqrt_m[:, :, None] * inv_sqrt_m[:, None, :]
-    p = projector.double()
-    h = p @ h @ p
+    if basis_u is not None:
+        u = basis_u.double()
+        if dof_mask is not None:
+            dmask = dof_mask.double()
+            h = h * dmask[:, :, None] * dmask[:, None, :]
+        h_u = h @ u
+        corr = (h_u - 0.5 * (u @ (u.mT @ h_u))) @ u.mT
+        h = h - (corr + corr.mT)
+        complement = u @ u.mT
+        if dof_mask is not None:
+            complement = complement + torch.diag_embed((~dof_mask).double())
+    else:
+        assert projector is not None
+        p = projector.double()
+        h = p @ h @ p
+        eye = torch.eye(h.shape[-1], device=h.device, dtype=h.dtype)
+        complement = eye - p
     if eigh_fp32 is None:
         eigh_fp32 = h.device.type == "cuda"
     norm = h.norm(dim=(1, 2))
@@ -161,8 +199,7 @@ def project_and_lift(
         shift = 1.1 * bound.clamp_min(1e-6)
     else:
         shift = 2.0 * norm + 100.0
-    eye = torch.eye(h.shape[-1], device=h.device, dtype=h.dtype)
-    h = h + shift[:, None, None] * (eye - p)
+    h = h + shift[:, None, None] * complement
     h = 0.5 * (h + h.mT)
     values, vectors = torch.linalg.eigh(h.float() if eigh_fp32 else h)
     return values.double(), vectors.double()
@@ -178,12 +215,109 @@ def mass_weighted_frequencies(
 
     Returns (freqs_cm1, mw_eigvecs, valid_mask, cart_modes).
     """
-    proj, valid, _ = rigid_projector(positions, atom_mask, masses=masses, mass_weighted=True)
-    eigvals, eigvecs = project_and_lift(hessians, proj, masses=masses, mass_weighted=True)
+    basis_u, valid, dof_mask = rigid_basis(positions, atom_mask, masses=masses, mass_weighted=True)
+    eigvals, eigvecs = project_and_lift(
+        hessians, basis_u=basis_u, dof_mask=dof_mask, masses=masses, mass_weighted=True
+    )
     freqs = eigvals.sign() * eigvals.abs().sqrt() * FREQ_CONV_CM1
     inv_sqrt_m = masses.double().clamp_min(1e-12).rsqrt().repeat_interleave(3, dim=1)
     cart_modes = eigvecs * inv_sqrt_m[:, :, None]
     return freqs.masked_fill(~valid, 0.0), eigvecs, valid, cart_modes
+
+
+@dataclass
+class ModeScore:
+    """Bond-stretch vs conformational-torsion score for a saddle's imaginary normal mode."""
+
+    lowest_freq_cm1: float
+    bond_stretch_frac: float
+    max_bond_rate: float
+    max_contact_rate: float
+    likely_torsional: bool
+
+
+@torch.no_grad()
+def score_imaginary_mode(
+    numbers: torch.Tensor,
+    positions: torch.Tensor,
+    hessian: torch.Tensor,
+    *,
+    cov_scale: float = 1.25,
+    contact_scale: float = 2.2,
+) -> ModeScore:
+    """Classify whether the lowest mass-weighted mode is bond-reactive or a conformational torsion.
+
+    Computes the squared projection of the lowest mass-weighted eigenvector onto the covalent
+    bond-distance Jacobian (`bond_stretch_frac`) and the maximum relative distance change rates
+    across covalent bonds (`<= cov_scale * (r_i + r_j)`) and nonbonded contacts (`<= contact_scale`).
+    """
+    z = torch.as_tensor(numbers, dtype=torch.long).reshape(-1)
+    pos = torch.as_tensor(positions, dtype=torch.float64, device=z.device).reshape(-1, 3)
+    n = len(z)
+    h = torch.as_tensor(hessian, dtype=torch.float64, device=z.device).reshape(1, 3 * n, 3 * n)
+    mask = torch.ones((1, n), dtype=torch.bool, device=z.device)
+    masses = atomic_masses_for(z)[None, :]
+    freqs, mw_evecs, valid, _ = mass_weighted_frequencies(pos[None], mask, masses, h)
+    if not bool(valid[0, 0]):
+        return ModeScore(0.0, 0.0, 0.0, 0.0, True)
+
+    lowest_freq = float(freqs[0, 0].item())
+    mode_mw = mw_evecs[0, :, 0]
+    sqrt_m = masses[0].clamp_min(1e-12).sqrt().repeat_interleave(3)
+    disp = (mode_mw / sqrt_m).reshape(n, 3)
+    disp = disp / disp.norm().clamp_min(1e-12)
+
+    ia, ib = torch.triu_indices(n, n, offset=1, device=z.device)
+    delta = pos[ib] - pos[ia]
+    dists = delta.norm(dim=-1)
+    if bool((dists == 0.0).any()):
+        raise ValueError("Distance derivatives are undefined for coincident atoms")
+    unit = delta / dists[:, None]
+    radii = covalent_radii_for(z)
+    radius_sums = radii[ia] + radii[ib]
+    bonds = dists <= cov_scale * radius_sums
+    contacts = ~bonds & (dists <= contact_scale * radius_sums)
+
+    rates = (unit * (disp[ib] - disp[ia])).sum(dim=-1).abs() / radius_sums
+    max_bond_rate = float(rates[bonds].max().item()) if bool(bonds.any()) else 0.0
+    max_contact_rate = float(rates[contacts].max().item()) if bool(contacts.any()) else 0.0
+
+    bond_stretch_frac = 0.0
+    if bool(bonds.any()):
+        b_i, b_j, b_u = ia[bonds], ib[bonds], unit[bonds]
+        n_bonds = int(b_i.numel())
+        rows = torch.arange(n_bonds, device=z.device)
+        jac = torch.zeros((n_bonds, n, 3), dtype=torch.float64, device=z.device)
+        jac[rows, b_i] = -b_u
+        jac[rows, b_j] = b_u
+        jac_mw = jac.reshape(n_bonds, 3 * n) / sqrt_m[None, :]
+        _, singular, vh = torch.linalg.svd(jac_mw, full_matrices=False)
+        rank_tol = torch.finfo(jac_mw.dtype).eps * max(jac_mw.shape) * singular[0]
+        proj = vh[singular > rank_tol] @ mode_mw
+        bond_stretch_frac = float((proj @ proj).clamp(0.0, 1.0).item())
+
+    likely_torsional = bond_stretch_frac < 0.08 and max_bond_rate < 0.08 and max_contact_rate < 0.12
+    return ModeScore(
+        lowest_freq_cm1=lowest_freq,
+        bond_stretch_frac=bond_stretch_frac,
+        max_bond_rate=max_bond_rate,
+        max_contact_rate=max_contact_rate,
+        likely_torsional=likely_torsional,
+    )
+
+
+def is_reactive_mode(
+    numbers: torch.Tensor,
+    positions: torch.Tensor,
+    hessian: torch.Tensor,
+    *,
+    imag_freq_thresh_cm1: float = -25.0,
+    cov_scale: float = 1.25,
+    contact_scale: float = 2.2,
+) -> bool:
+    """Return True if the saddle has an imaginary mode below threshold that is not purely torsional."""
+    score = score_imaginary_mode(numbers, positions, hessian, cov_scale=cov_scale, contact_scale=contact_scale)
+    return score.lowest_freq_cm1 < imag_freq_thresh_cm1 and not score.likely_torsional
 
 
 def trust_damping(

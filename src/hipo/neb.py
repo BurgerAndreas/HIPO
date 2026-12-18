@@ -368,7 +368,12 @@ def _run_hessian_string(
         local_batch = image_batch if n_act == k_paths else image_batch.select(img_indices)
 
         xyz_flat = x_img[act_paths].reshape(n_act * n_images, n_max, 3)
-        e_flat, f_flat = backend.evaluate_energy_forces(local_batch, xyz_flat)
+        use_fused = bool(getattr(backend, "supports_fused_efh", False)) and step < string_steps
+        if use_fused:
+            e_flat, f_flat, h_all = backend.evaluate_energy_forces_and_hessians(local_batch, xyz_flat)
+        else:
+            e_flat, f_flat = backend.evaluate_energy_forces(local_batch, xyz_flat)
+            h_all = None
         e_act = e_flat.reshape(n_act, n_images)
         f_act = f_flat.reshape(n_act, n_images, n_max, 3) * mask_k[act_paths]
         finite = e_act.isfinite() & f_act.flatten(2).isfinite().all(dim=2)
@@ -408,12 +413,16 @@ def _run_hessian_string(
                 xyz_flat = x_img[act_paths].reshape(n_act * n_images, n_max, 3)
                 f_act, tau_act = f_act[keep], tau_act[keep]
                 ci_idx, has_peak = ci_idx[keep], has_peak[keep]
+                if h_all is not None:
+                    h_all = h_all.reshape(len(keep), n_images, 3 * n_max, 3 * n_max)[keep].reshape(
+                        n_act * n_images, 3 * n_max, 3 * n_max
+                    )
 
         is_climbing = torch.zeros((n_act, n_images), dtype=torch.bool, device=device)
         if step >= climb_start:
             is_climbing[act_rows, ci_idx] = has_peak
 
-        h_flat = backend.evaluate_hessians(local_batch, xyz_flat)
+        h_flat = h_all if h_all is not None else backend.evaluate_hessians(local_batch, xyz_flat)
         dx_3d = _hessian_perp_and_climb_step(
             xyz_flat,
             f_act.reshape(n_act * n_images, n_max, 3),
@@ -501,8 +510,7 @@ def _polish_and_package(
                     sad.statuses[dst] = retry.statuses[src]
                     sad.geometries[dst] = retry.geometries[src]
     else:
-        e_out, f_out = backend.evaluate_energy_forces(batch, peak_x)
-        h_out = backend.evaluate_hessians(batch, peak_x)
+        e_out, f_out, h_out = backend.evaluate_energy_forces_and_hessians(batch, peak_x)
         freq_p, _, val_p, _ = mass_weighted_frequencies(peak_x, batch.atom_mask, batch.masses, h_out)
         fm = freq_p.masked_fill(~val_p, float("inf"))
         n_neg_p = ((freq_p < imag_freq_thresh_cm1) & val_p).sum(dim=1)
@@ -784,9 +792,8 @@ def single_ended_neb(
         front = prev_x + step_vec
 
         for _ in range(max(0, grow_perp_steps)):
-            _, f_front = backend.evaluate_energy_forces(local_batch, front)
+            _, f_front, h_front = backend.evaluate_energy_forces_and_hessians(local_batch, front)
             f_front = f_front * local_batch.atom_mask[..., None]
-            h_front = backend.evaluate_hessians(local_batch, front)
             dx_perp = _hessian_perp_and_climb_step(
                 front,
                 f_front,

@@ -22,14 +22,18 @@ from .geom import (
     ATOMIC_MASSES,
     COVALENT_RADII,
     FREQ_CONV_CM1,
+    ModeScore,
     ThermoResult,
     bond_adjacency,
     deduplicate,
+    is_reactive_mode,
     kabsch_align,
     mass_weighted_frequencies,
     project_and_lift,
     quasi_rrho_thermo,
+    rigid_basis,
     rigid_projector,
+    score_imaginary_mode,
 )
 from .irc import IRCResult, verify_irc
 from .neb import NEBResult, coordinate_direction, idpp_interpolate, neb_search, single_ended_neb
@@ -81,12 +85,15 @@ def thermochemistry(
     batch, x0 = Batch.from_structures(
         structures, device=backend.device, default_charge=default_charge, default_spin=default_spin
     )
-    e = (
-        backend.evaluate_energy_forces(batch, x0)[0]
-        if energies_eV is None
-        else torch.as_tensor(energies_eV, device=backend.device, dtype=torch.float64).reshape(batch.batch_size)
-    )
-    h = backend.evaluate_hessians(batch, x0) if hessians is None else hessians.to(device=backend.device, dtype=torch.float64)
+    if energies_eV is None and hessians is None:
+        e, _, h = backend.evaluate_energy_forces_and_hessians(batch, x0)
+    else:
+        e = (
+            backend.evaluate_energy_forces(batch, x0)[0]
+            if energies_eV is None
+            else torch.as_tensor(energies_eV, device=backend.device, dtype=torch.float64).reshape(batch.batch_size)
+        )
+        h = backend.evaluate_hessians(batch, x0) if hessians is None else hessians.to(device=backend.device, dtype=torch.float64)
     freqs, _, valid, _ = mass_weighted_frequencies(x0, batch.atom_mask, batch.masses, h)
     return quasi_rrho_thermo(
         x0,
@@ -120,14 +127,18 @@ __all__ = [
     "ATOMIC_MASSES",
     "COVALENT_RADII",
     "FREQ_CONV_CM1",
+    "ModeScore",
     "ThermoResult",
     "bond_adjacency",
     "deduplicate",
+    "is_reactive_mode",
     "kabsch_align",
     "mass_weighted_frequencies",
     "project_and_lift",
     "quasi_rrho_thermo",
+    "rigid_basis",
     "rigid_projector",
+    "score_imaginary_mode",
     "thermochemistry",
     "vibrational_frequencies",
     # Geometry optimization & P-RFO saddle search

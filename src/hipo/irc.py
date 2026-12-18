@@ -14,7 +14,8 @@ from .geom import (
     mass_weighted_frequencies,
     min_interatomic_distances,
     project_and_lift,
-    rigid_projector,
+    rigid_basis,
+    score_imaginary_mode,
 )
 from .solvers import batched_minimize
 
@@ -35,6 +36,7 @@ class IRCResult:
     reverse_monotonic: list[bool]
     distinct_basins: list[bool]             # distinct bond graph (or geometry) and both converged below TS
     connects_expected: list[bool]           # matches expected_endpoints bond graphs if given, else distinct_basins
+    torsional_screened: list[bool] | None = None
 
 
 def _irc_exponential_predictor(
@@ -86,6 +88,7 @@ def verify_irc(
     bond_scale: float = 1.2,
     energy_drop_tol: float = 1e-4,
     min_interatomic_dist: float = 0.45,
+    screen_torsions: bool = False,
     default_charge: int = 0,
     default_spin: int = 1,
 ) -> IRCResult:
@@ -95,21 +98,36 @@ def verify_irc(
     `irc_steps` mass-weighted IRC predictor steps (exact local quadratic exponential flow
     using HIP Hessians for the first `hessian_irc_steps`, then mass-weighted steepest descent),
     and finishes both branches with monotonic Hessian Newton-Marquardt minimization.
+    Set `screen_torsions=True` to skip launching IRC on purely conformational torsional modes.
     """
     batch, x_ts = Batch.from_structures(
         saddles, device=backend.device, default_charge=default_charge, default_spin=default_spin
     )
     count = batch.batch_size
 
-    if saddle_energies is None:
-        ts_e, _ = backend.evaluate_energy_forces(batch, x_ts)
+    if saddle_energies is None and saddle_hessians is None:
+        ts_e, _, ts_h = backend.evaluate_energy_forces_and_hessians(batch, x_ts)
     else:
-        ts_e = torch.as_tensor(saddle_energies, device=backend.device, dtype=torch.float64).reshape(count)
+        if saddle_energies is None:
+            ts_e, _ = backend.evaluate_energy_forces(batch, x_ts)
+        else:
+            ts_e = torch.as_tensor(saddle_energies, device=backend.device, dtype=torch.float64).reshape(count)
+        if saddle_hessians is None:
+            ts_h = backend.evaluate_hessians(batch, x_ts)
+        else:
+            ts_h = saddle_hessians.to(device=backend.device, dtype=torch.float64)
 
-    if saddle_hessians is None:
-        ts_h = backend.evaluate_hessians(batch, x_ts)
-    else:
-        ts_h = saddle_hessians.to(device=backend.device, dtype=torch.float64)
+    torsional_flags = [False] * count
+    if screen_torsions:
+        for i in range(count):
+            n = int(batch.sizes[i].item())
+            score = score_imaginary_mode(
+                batch.numbers[i, :n],
+                x_ts[i, :n],
+                ts_h[i, : 3 * n, : 3 * n],
+            )
+            torsional_flags[i] = score.likely_torsional
+    keep_mask = torch.tensor([not flag for flag in torsional_flags], dtype=torch.bool, device=batch.device)
 
     parent = torch.arange(count, device=batch.device).repeat(2)
     branch = batch.select(parent)
@@ -142,7 +160,7 @@ def verify_irc(
         force = torch.where(take[:, None, None], ft, force)
         launched |= take
 
-    downhill = launched & (freq[parent, 0] < 0.0) & valid[parent, 0]
+    downhill = launched & (freq[parent, 0] < 0.0) & valid[parent, 0] & keep_mask[parent]
     x = torch.where(downhill[:, None, None], x, origin)
     energy = torch.where(downhill, energy, ts_energy)
     force = torch.where(downhill[:, None, None], force, 0.0)
@@ -153,14 +171,18 @@ def verify_irc(
     for step in range(irc_steps):
         if step % 2 == 0 and not bool((downhill & (arc > 1e-4)).any()):
             break
-        proj, valid_modes, _ = rigid_projector(x, branch.atom_mask, masses=branch.masses, mass_weighted=True)
+        basis_u, valid_modes, dof_mask = rigid_basis(x, branch.atom_mask, masses=branch.masses, mass_weighted=True)
         if step < hessian_irc_steps:
             h = backend.evaluate_hessians(branch, x)
-            eigen, vectors = project_and_lift(h, proj, masses=branch.masses, mass_weighted=True)
+            eigen, vectors = project_and_lift(
+                h, basis_u=basis_u, dof_mask=dof_mask, masses=branch.masses, mass_weighted=True
+            )
             cart = vectors * inv_sqrt_m[:, :, None] * valid_modes[:, None, :]
             dx = _irc_exponential_predictor(eigen.masked_fill(~valid_modes, 0.0), cart, force, arc).flatten(1)
         else:
-            dx = (proj @ (force.flatten(1) * inv_sqrt_m)[..., None]).squeeze(-1) * inv_sqrt_m
+            f_mw = force.flatten(1) * inv_sqrt_m * dof_mask
+            f_proj = f_mw - (basis_u @ (basis_u.mT @ f_mw.unsqueeze(-1))).squeeze(-1)
+            dx = f_proj * inv_sqrt_m
             dx = dx * (arc / dx.norm(dim=1).clamp_min(1e-12))[:, None]
         trial = x + bound_step(dx, x, branch.atom_mask, arc, per_atom=False, min_interatomic_dist=min_interatomic_dist)
         et, ft = backend.evaluate_energy_forces(branch, trial)
@@ -171,7 +193,10 @@ def verify_irc(
         force = torch.where(take[:, None, None], ft, force)
         arc = torch.where(take, float(arc_step), arc * 0.5)
 
-    x, e, f, ok, _ = batched_minimize(backend, branch, x, fmax=fmax, max_steps=max_steps, monotonic=irc_steps > 2)
+    if bool(downhill.any()):
+        x, e, f, ok, _ = batched_minimize(backend, branch, x, fmax=fmax, max_steps=max_steps, monotonic=irc_steps > 2)
+    else:
+        e, f, ok = energy, force, torch.zeros_like(downhill)
     fmax_vals = f.norm(dim=-1).amax(dim=1)
     lower = e < ts_energy - energy_drop_tol
     ok = ok & lower & downhill
@@ -222,4 +247,5 @@ def verify_irc(
         reverse_monotonic=rev_mono,
         distinct_basins=distinct,
         connects_expected=connects,
+        torsional_screened=torsional_flags,
     )

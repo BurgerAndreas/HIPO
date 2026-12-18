@@ -588,3 +588,249 @@ def test_chunked_backend_limits_and_hip_adapters(monkeypatch):
     assert "latent_dim" not in mapped and "extra_orb_initialization" not in mapped
     assert mapped["orb_initialization"] == "pretrained"
     assert mapped["hidden"] == 512 and mapped["cutoff"] == 12.0 and mapped["structural_asr"] is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Tier 1 Upgrades: Low-Rank Eckart, Fused (E,F,H), Queue, Prune, Torsion Screen
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mass_weighted", [False, True])
+def test_low_rank_rigid_basis_matches_dense_projector(mass_weighted):
+    structures = [
+        ([8, 1, 1], [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]]),
+        ([6, 8, 8], [[0.0, 0.0, -1.16], [0.0, 0.0, 0.0], [0.0, 0.0, 1.16]]),
+        ([8, 1], [[0.3, 0.1, 0.2], [-0.6, 0.4, 0.7]]),
+        ([1], [[0.5, -0.2, 0.3]]),
+    ]
+    batch, pos = Batch.from_structures(structures, device="cpu")
+    gen = torch.Generator().manual_seed(7)
+    a = torch.randn((len(structures), 9, 9), generator=gen, dtype=torch.float64)
+    hess = a @ a.mT
+
+    proj, valid_p, _ = rigid_projector(pos, batch.atom_mask, masses=batch.masses, mass_weighted=mass_weighted)
+    basis_u, valid_b, dof_mask = hipo.rigid_basis(pos, batch.atom_mask, masses=batch.masses, mass_weighted=mass_weighted)
+    assert torch.equal(valid_p, valid_b)
+
+    vals_p, _ = project_and_lift(hess, proj, masses=batch.masses, mass_weighted=mass_weighted, eigh_fp32=False)
+    vals_b, _ = project_and_lift(
+        hess, basis_u=basis_u, dof_mask=dof_mask, masses=batch.masses, mass_weighted=mass_weighted, eigh_fp32=False
+    )
+    torch.testing.assert_close(vals_b[valid_b], vals_p[valid_p], atol=1e-10, rtol=1e-10)
+
+
+def test_fused_efh_single_backbone_uma_and_orb(monkeypatch):
+    # 1) HIP-UMA single-backbone hook captures teacher backbone output without calling hip.features()
+    backbone_calls = 0
+    hip_feature_calls = 0
+
+    class _FakeBackbone(torch.nn.Module):
+        radius_pbc_version = 2
+
+        def forward(self, data):
+            nonlocal backbone_calls
+            backbone_calls += 1
+            return {"node_embedding": data.pos.clone()}
+
+    class _FakeTemplate:
+        def __init__(self, sizes):
+            self.pos = torch.zeros((sum(sizes), 3), dtype=torch.float32)
+            self._sizes = sizes
+            self.hip_sizes = []
+            self.hip_fused_loss = False
+
+        def keys(self):
+            return {"pos"}
+
+    fake_bb = _FakeBackbone()
+
+    class _FakePredictor:
+        model = SimpleNamespace(backbone=fake_bb)
+
+        def predict(self, packed):
+            emb = fake_bb(packed)
+            return {"energy": torch.tensor([float(n) for n in packed._sizes]), "forces": -emb["node_embedding"]}
+
+    class _FakeHIP:
+        backbone = fake_bb
+
+        def features(self, packed, precision="fp32"):
+            nonlocal hip_feature_calls
+            hip_feature_calls += 1
+            return {"node_embedding": packed.pos}
+
+        def head(self, packed, features):
+            assert "node_embedding" in features
+            return {"hessian": torch.cat([torch.eye(3 * n).reshape(-1) * float(n) for n in packed.hip_sizes])}
+
+    uma = HIPUMABackend(SimpleNamespace(predictor=_FakePredictor(), hip=_FakeHIP(), device="cpu"), device="cpu")
+
+    def _fake_pack(positions, rows, keys):
+        sizes = [len(k[0]) for k in keys]
+        t = _FakeTemplate(sizes)
+        width = max(sizes)
+        flat = torch.tensor([i * width + j for i, n in enumerate(sizes) for j in range(n)], dtype=torch.long)
+        pos_c = positions[rows, :width].reshape(-1, 3)
+        t.pos = (pos_c if len(pos_c) == len(flat) else pos_c.index_select(0, flat)).float()
+        return t, sizes, flat
+
+    monkeypatch.setattr(uma, "_pack_atomic_batch", _fake_pack)
+    b2, x2 = Batch.from_structures(
+        [([1, 1], [[0.0, 0.0, 0.0], [0.7, 0.0, 0.0]]), ([8, 1, 1], [[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [0.0, 0.9, 0.0]])],
+        device="cpu",
+    )
+    e, f, h = uma.evaluate_energy_forces_and_hessians(b2, x2)
+    assert backbone_calls == 1 and hip_feature_calls == 0
+    assert uma.stats.fused_batches == 1 and uma.stats.fused_geometries == 2
+    assert e.tolist() == [2.0, 3.0]
+    torch.testing.assert_close(h[1, :9, :9], 3.0 * torch.eye(9, dtype=torch.float64))
+
+    # 2) HIP-Orb single-backbone reuse via base(graph) -> features(..., base_out=predictions)
+    orb_base_calls = 0
+
+    class _FakeAtomGraphs:
+        def __init__(self, **kw):
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    def _fake_rg(positions, cells, pbcs, radius, max_number_neighbors, n_node, node_batch_index, device, **kw):
+        ei = torch.zeros((2, 0), dtype=torch.long, device=device)
+        return ei, torch.zeros((0, 3), device=device), torch.zeros((0, 3), device=device), torch.zeros_like(n_node)
+
+    monkeypatch.setitem(sys.modules, "orb_models", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "orb_models.common", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, "orb_models.common.atoms", SimpleNamespace(graph_featurization=SimpleNamespace(batch_compute_pbc_radius_graph=_fake_rg))
+    )
+    monkeypatch.setitem(
+        sys.modules, "orb_models.common.atoms.graph_featurization", SimpleNamespace(batch_compute_pbc_radius_graph=_fake_rg)
+    )
+    monkeypatch.setitem(
+        sys.modules, "orb_models.common.atoms.batch", SimpleNamespace(graph_batch=SimpleNamespace(AtomGraphs=_FakeAtomGraphs))
+    )
+    monkeypatch.setitem(
+        sys.modules, "orb_models.common.atoms.batch.graph_batch", SimpleNamespace(AtomGraphs=_FakeAtomGraphs)
+    )
+
+    class _FakeOrbBase(torch.nn.Module):
+        energy_name = "energy"
+        grad_forces_name = "forces"
+
+        def __init__(self):
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1, dtype=torch.float32))
+
+        def forward(self, graph):
+            nonlocal orb_base_calls
+            orb_base_calls += 1
+            return {"energy": graph.n_node.to(torch.float32), "forces": -graph.node_features["positions"].clone(), "latents": True}
+
+    class _FakeOrbHIP:
+        adapter = SimpleNamespace(radius=6.0, max_num_neighbors=20)
+        base = _FakeOrbBase()
+
+        def features(self, graph, sizes=None, base_out=None):
+            assert base_out is not None and base_out["latents"] is True
+            return sizes
+
+        def head(self, features):
+            return [torch.eye(3 * int(n)) * float(n) for n in features.tolist()]
+
+    orb = HIPOrbBackend(_FakeOrbHIP(), device="cpu")
+    e_o, f_o, h_o = orb.evaluate_energy_forces_and_hessians(b2, x2)
+    assert orb_base_calls == 1 and orb.stats.fused_batches == 1
+    assert e_o.tolist() == [2.0, 3.0]
+    torch.testing.assert_close(f_o[0, :2], -x2[0, :2], atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(h_o[0, :6, :6], 2.0 * torch.eye(6, dtype=torch.float64))
+
+
+def test_prfo_refill_queue_and_physics_prune():
+    backend = AnalyticBackend(_proton_transfer_pes, device="cpu")
+    (z4, r4), _ = _make_pt_pair(with_spectator=False)
+    (z5, r5), _ = _make_pt_pair(with_spectator=True)
+
+    structs, tans = [], []
+    offsets = [-0.18, 0.16, -0.12, 0.20, -0.14]
+    for i, dx in enumerate(offsets):
+        z, base = (z4, r4) if i % 2 == 0 else (z5, r5)
+        g = base.clone()
+        g[3] = torch.tensor([dx, -0.82, 0.03 * ((-1) ** i)], dtype=torch.float64)
+        t = torch.zeros_like(g)
+        t[3, 0] = 1.0
+        structs.append((z, g))
+        tans.append(t)
+
+    res = hipo.prfo_search(backend, structs, tangents=tans, fmax=1e-4, max_steps=30, max_batch=2)
+    assert res.converged.all(), res.statuses
+    assert [len(g) for g in res.geometries] == [4, 5, 4, 5, 4]
+    expected = 1.6 * (0.65**4)
+    torch.testing.assert_close(res.energies, torch.full_like(res.energies, expected), atol=1e-4, rtol=1e-4)
+
+    # Physics pruning: pure convex quadratic bowl has positive ascent eigenvalue every step -> pruned_positive_eig
+    def convex_bowl(pos, mask, batch, rows):
+        d01 = (pos[:, 1] - pos[:, 0]).norm(dim=-1)
+        return 5.0 * (d01 - 1.2).square()
+
+    bowl_backend = AnalyticBackend(convex_bowl, device="cpu")
+    z_co = torch.tensor([6, 8], dtype=torch.long)
+    x_co = torch.tensor([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]], dtype=torch.float64)
+    solver = hipo.SaddleSolver(
+        fmax=1e-4, max_steps=20, physics_prune=True, prune_pos_eig_streak=3, prune_energy_eV=0.5, prune_energy_min_step=1
+    )
+    b_co, p_co = Batch.from_structures([(z_co, x_co)], device="cpu")
+    pruned = solver.run(bowl_backend, b_co, p_co)
+    assert not pruned.converged[0]
+    assert pruned.statuses[0] in {"pruned_positive_eig", "pruned_energy"}
+    assert int(pruned.iterations[0]) < 20
+
+
+def test_torsional_mode_screening_and_irc_skip():
+    # 1) Reactive proton-transfer TS -> NOT torsional
+    pt_backend = AnalyticBackend(_proton_transfer_pes, device="cpu")
+    r_pt, _ = _make_pt_pair()
+    ts_pt = r_pt[1].clone()
+    ts_pt[3] = torch.tensor([0.0, -0.85, 0.0], dtype=torch.float64)
+    b_pt, x_pt = Batch.from_structures([(r_pt[0], ts_pt)], device="cpu")
+    h_pt = pt_backend.evaluate_hessians(b_pt, x_pt)[0]
+    score_pt = hipo.score_imaginary_mode(r_pt[0], ts_pt, h_pt)
+    assert not score_pt.likely_torsional
+    assert hipo.is_reactive_mode(r_pt[0], ts_pt, h_pt)
+
+    # 2) Pure H-C-C-H dihedral torsion barrier (eclipsed phi=0) -> likely_torsional=True
+    def torsion_pes(pos, mask, batch, rows):
+        b0 = pos[:, 1] - pos[:, 0]
+        b1 = pos[:, 2] - pos[:, 1]
+        b2 = pos[:, 3] - pos[:, 2]
+        d01, d12, d23 = b0.norm(dim=-1), b1.norm(dim=-1), b2.norm(dim=-1)
+        bonds = 25.0 * ((d01 - 1.1).square() + (d12 - 1.5).square() + (d23 - 1.1).square())
+        u0 = b0 / d01[:, None].clamp_min(1e-12)
+        u1 = b1 / d12[:, None].clamp_min(1e-12)
+        u2 = b2 / d23[:, None].clamp_min(1e-12)
+        cos_a = (-u0 * u1).sum(dim=-1)
+        cos_b = (-u1 * u2).sum(dim=-1)
+        angles = 15.0 * ((cos_a - (-0.3333)).square() + (cos_b - (-0.3333)).square())
+        n1 = torch.linalg.cross(b0, b1)
+        n2 = torch.linalg.cross(b1, b2)
+        cos_phi = (n1 * n2).sum(dim=-1) / (n1.norm(dim=-1) * n2.norm(dim=-1)).clamp_min(1e-12)
+        # Maximum at eclipsed (cos_phi = +1), minimum at trans (cos_phi = -1)
+        return bonds + angles + 0.15 * cos_phi
+
+    t_backend = AnalyticBackend(torsion_pes, device="cpu")
+    z_t = torch.tensor([1, 6, 6, 1], dtype=torch.long)
+    # Eclipsed H-C-C-H geometry (all in xy-plane, H on +y side -> dihedral phi=0)
+    dx_h = 1.1 * (1.0 / 3.0)
+    dy_h = 1.1 * math.sqrt(8.0 / 9.0)
+    x_t = torch.tensor(
+        [[-dx_h, dy_h, 0.0], [0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [1.5 + dx_h, dy_h, 0.0]],
+        dtype=torch.float64,
+    )
+    bt, xt = Batch.from_structures([(z_t, x_t)], device="cpu")
+    ht = t_backend.evaluate_hessians(bt, xt)[0]
+    score_t = hipo.score_imaginary_mode(z_t, x_t, ht)
+    assert score_t.lowest_freq_cm1 < -25.0
+    assert score_t.likely_torsional
+    assert not hipo.is_reactive_mode(z_t, x_t, ht)
+
+    irc_t = hipo.verify_irc(t_backend, [(z_t, x_t)], saddle_hessians=ht[None], screen_torsions=True, irc_steps=2, max_steps=10)
+    assert irc_t.torsional_screened == [True]
+    assert irc_t.distinct_basins == [False]

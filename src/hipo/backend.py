@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import os
 import time
 from collections import OrderedDict
@@ -30,9 +31,12 @@ class EvaluationStats:
     energy_force_geometries: int = 0
     hessian_batches: int = 0
     hessian_geometries: int = 0
+    fused_batches: int = 0
+    fused_geometries: int = 0
     oom_splits: int = 0
     energy_force_wall_s: float = 0.0
     hessian_wall_s: float = 0.0
+    fused_wall_s: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -42,9 +46,12 @@ class EvaluationStats:
         self.energy_force_geometries = 0
         self.hessian_batches = 0
         self.hessian_geometries = 0
+        self.fused_batches = 0
+        self.fused_geometries = 0
         self.oom_splits = 0
         self.energy_force_wall_s = 0.0
         self.hessian_wall_s = 0.0
+        self.fused_wall_s = 0.0
 
 
 def _unpack_structure(item: Any, default_charge: int, default_spin: int) -> tuple[torch.Tensor, torch.Tensor, int, int]:
@@ -188,13 +195,19 @@ class PESBackend(Protocol):
         self, batch: Batch, positions: torch.Tensor
     ) -> torch.Tensor: ...
 
+    def evaluate_energy_forces_and_hessians(
+        self, batch: Batch, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
 
 class ChunkedBackend:
     """Size-sorted chunking and automatic CUDA OOM-splitting base for PES backends.
 
-    Subclass this and implement `_eval_ef_chunk` and `_eval_hess_chunk` to wrap any
-    custom batched PyTorch / HIP model.
+    Subclass this and implement `_eval_ef_chunk` and `_eval_hess_chunk` (and optionally
+    `_eval_efh_chunk` with `supports_fused_efh = True` for single-backbone fused E/F+H).
     """
+
+    supports_fused_efh: bool = False
 
     def __init__(
         self,
@@ -269,6 +282,13 @@ class ChunkedBackend:
     ) -> torch.Tensor:
         raise NotImplementedError
 
+    def _eval_efh_chunk(
+        self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        e, f = self._eval_ef_chunk(batch, positions, rows, keys=keys)
+        h = self._eval_hess_chunk(batch, positions, rows, keys=keys)
+        return e, f, h
+
     def _evaluate(self, batch: Batch, x: torch.Tensor, hessian: bool):
         b, n = batch.batch_size, batch.max_atoms
         data = x.new_zeros((b, 3 * n, 3 * n) if hessian else (b, n, 3))
@@ -308,11 +328,64 @@ class ChunkedBackend:
             run_chunk(*group)
         return data if hessian else (energy, data)
 
+    def _evaluate_fused(
+        self, batch: Batch, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        b, n = batch.batch_size, batch.max_atoms
+        energy = x.new_empty(b)
+        forces = x.new_zeros((b, n, 3))
+        hessians = x.new_zeros((b, 3 * n, 3 * n))
+
+        def run_chunk(rows, sizes, keys):
+            width = sizes[-1]
+            d = 3 * width
+            mask = batch.atom_mask[rows, :width]
+            dof = mask.repeat_interleave(3, dim=1)
+            t0 = time.perf_counter()
+            try:
+                e, f, h = self._eval_efh_chunk(batch, x, rows, keys=keys)
+                energy[rows] = e.detach().to(energy)
+                forces[rows, :width] = f[:, :width].detach().to(forces) * mask[..., None]
+                h_sub = h[:, :d, :d].detach().to(hessians)
+                hessians[rows, :d, :d] = 0.5 * (h_sub + h_sub.mT) * dof[:, :, None] * dof[:, None, :]
+            except torch.cuda.OutOfMemoryError:
+                if len(rows) == 1:
+                    raise
+            else:
+                dt = time.perf_counter() - t0
+                self.stats.fused_batches += 1
+                self.stats.fused_geometries += len(rows)
+                self.stats.fused_wall_s += dt
+                self.stats.energy_force_batches += 1
+                self.stats.energy_force_geometries += len(rows)
+                self.stats.hessian_batches += 1
+                self.stats.hessian_geometries += len(rows)
+                return
+            self.stats.oom_splits += 1
+            torch.cuda.empty_cache()
+            mid = len(rows) // 2
+            run_chunk(rows[:mid], sizes[:mid], keys[:mid])
+            run_chunk(rows[mid:], sizes[mid:], keys[mid:])
+
+        for group in self._plan(batch, hessian=True):
+            run_chunk(*group)
+        return energy, forces, hessians
+
     def evaluate_energy_forces(self, batch: Batch, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return self._evaluate(batch, positions, hessian=False)
 
     def evaluate_hessians(self, batch: Batch, positions: torch.Tensor) -> torch.Tensor:
         return self._evaluate(batch, positions, hessian=True)
+
+    def evaluate_energy_forces_and_hessians(
+        self, batch: Batch, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Evaluate (energy, forces, hessians), using a single backbone pass when supported."""
+        if self.supports_fused_efh:
+            return self._evaluate_fused(batch, positions)
+        e, f = self.evaluate_energy_forces(batch, positions)
+        h = self.evaluate_hessians(batch, positions)
+        return e, f, h
 
 
 class AnalyticBackend(ChunkedBackend):
@@ -362,9 +435,12 @@ class AnalyticBackend(ChunkedBackend):
 class HIPUMABackend(ChunkedBackend):
     """Pure-PyTorch GPU backend for HIP-UMA (FrozenHIP Hessian head + UMA-S-1.2 teacher).
 
-    Builds Fairchem `AtomicData` templates directly from PyTorch tensors (zero ASE).
+    Builds Fairchem `AtomicData` templates directly from PyTorch tensors (zero ASE) and
+    supports single-backbone fused `(E, F, H)` evaluation by capturing teacher backbone latents.
     Use `HIPUMABackend.from_pretrained(...)` to auto-download checkpoints from Hugging Face.
     """
+
+    supports_fused_efh: bool = True
 
     def __init__(
         self,
@@ -494,6 +570,35 @@ class HIPUMABackend(ChunkedBackend):
             enable_block_so2(hip.head)
         if saved.get("projected_readout"):
             enable_projected_readout(hip.head)
+        if saved.get("fused_rotations"):
+            try:
+                from fairchem.core.frozen_hip.rotations import enable_fused_rotations
+
+                enable_fused_rotations(hip.head)
+            except ImportError:
+                pass
+        if saved.get("fused_scatter"):
+            try:
+                from fairchem.core.frozen_hip.scatter import enable_fused_scatter
+
+                enable_fused_scatter(hip.head, segmented=bool(saved.get("segmented_scatter", False)))
+            except ImportError:
+                pass
+        if saved.get("fused_wigner"):
+            try:
+                from fairchem.core.frozen_hip.wigner import enable_fused_wigner
+
+                enable_fused_wigner(hip.head)
+            except ImportError:
+                pass
+        if saved.get("fused_radial"):
+            try:
+                from fairchem.core.frozen_hip.radial import configure_radial_tile, enable_fused_radial
+
+                enable_fused_radial(hip.head)
+                configure_radial_tile(int(saved.get("radial_tile", 64)))
+            except ImportError:
+                pass
         hip.head.load_state_dict(saved["head"], strict=True)
         hip.requires_grad_(False).eval()
 
@@ -592,6 +697,32 @@ class HIPUMABackend(ChunkedBackend):
         forces.view(-1, 3).index_copy_(0, flat_atoms, predicted)
         return energies, forces
 
+    @staticmethod
+    def _unpack_flat_hessians(flat: torch.Tensor, sizes: list[int]) -> torch.Tensor:
+        dims = [3 * n for n in sizes]
+        if flat.numel() != sum(d * d for d in dims):
+            raise ValueError("Batched HIP-UMA Hessian layout differs from molecule sizes")
+        width = max(dims)
+        if flat.numel() == len(sizes) * width * width:
+            return flat.reshape(len(sizes), width, width)
+        hessians = flat.new_zeros((len(sizes), width, width))
+        row, offset = 0, 0
+        for dim, group in groupby(dims):
+            count = sum(1 for _ in group)
+            size = count * dim * dim
+            hessians[row : row + count, :dim, :dim] = flat[offset : offset + size].reshape(count, dim, dim)
+            row += count
+            offset += size
+        return hessians
+
+    def _teacher_backbone(self):
+        predictor = getattr(self.model, "predictor", None)
+        model = getattr(predictor, "model", None)
+        if model is None:
+            return None
+        inner = getattr(model, "module", model)
+        return getattr(inner, "backbone", None)
+
     def _eval_hess_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
         packed, sizes, _ = self._pack_atomic_batch(positions, rows, keys)
         packed.hip_sizes = sizes
@@ -604,29 +735,84 @@ class HIPUMABackend(ChunkedBackend):
         bf16_head = self.device.type == "cuda" and self.hip_precision == "bf16"
         with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=bf16_head):
             flat = self.model.hip.head(packed, features)["hessian"].detach().reshape(-1)
-        dims = [3 * n for n in sizes]
-        if flat.numel() != sum(d * d for d in dims):
-            raise ValueError("Batched HIP-UMA Hessian layout differs from molecule sizes")
-        width = max(dims)
-        if flat.numel() == len(rows) * width * width:
-            return flat.reshape(len(rows), width, width)
-        hessians = flat.new_zeros((len(rows), width, width))
-        row, offset = 0, 0
-        for dim, group in groupby(dims):
-            count = sum(1 for _ in group)
-            size = count * dim * dim
-            hessians[row : row + count, :dim, :dim] = flat[offset : offset + size].reshape(count, dim, dim)
-            row += count
-            offset += size
-        return hessians
+        return self._unpack_flat_hessians(flat, sizes)
+
+    @torch.enable_grad()
+    def _eval_efh_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
+        """Single-backbone fused (E, F, H): capture teacher backbone latents during E/F, then run HIP head."""
+        backbone = self._teacher_backbone()
+        if backbone is None or not hasattr(backbone, "register_forward_hook"):
+            e, f = self._eval_ef_chunk(batch, positions, rows, keys=keys)
+            h = self._eval_hess_chunk(batch, positions, rows, keys=keys)
+            return e, f, h
+
+        packed, sizes, flat_atoms = self._pack_atomic_batch(positions, rows, keys)
+        captured: dict[str, Any] = {}
+
+        def _capture_hook(_mod, args, out):
+            if args and isinstance(out, dict):
+                captured["data"] = args[0]
+                captured["emb"] = {
+                    k: (
+                        v.detach().float()
+                        if k == "node_embedding" and torch.is_tensor(v)
+                        else (v.detach() if torch.is_tensor(v) else v)
+                    )
+                    for k, v in out.items()
+                }
+
+        handle = backbone.register_forward_hook(_capture_hook)
+        try:
+            use_bf16 = self.ef_precision == "bf16" and self.device.type == "cuda"
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                out = self.model.predictor.predict(packed)
+        finally:
+            handle.remove()
+
+        energies = out["energy"].detach().to(device=self.device, dtype=torch.float64).reshape(len(rows))
+        width = max(sizes)
+        predicted = out["forces"].detach().to(energies)
+        if len(flat_atoms) == len(rows) * width:
+            forces = predicted.reshape(len(rows), width, 3)
+        else:
+            forces = energies.new_zeros((len(rows), width, 3))
+            forces.view(-1, 3).index_copy_(0, flat_atoms, predicted)
+
+        if "emb" not in captured:
+            hessians = self._eval_hess_chunk(batch, positions, rows, keys=keys)
+            return energies, forces, hessians
+
+        data_dev = captured["data"]
+        data_dev.hip_sizes = sizes
+        data_dev.hip_fused_loss = False
+        bf16_head = self.device.type == "cuda" and self.hip_precision == "bf16"
+        with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=bf16_head):
+            flat = self.model.hip.head(data_dev, captured["emb"])["hessian"].detach().reshape(-1)
+        return energies, forces, self._unpack_flat_hessians(flat, sizes)
 
 
 class HIPOrbBackend(ChunkedBackend):
-    """Native pure-PyTorch GPU backend for HIP-Orb (HIPOrb head on frozen OrbMol-v2, zero ASE)."""
+    """Native pure-PyTorch GPU backend for HIP-Orb (HIPOrb head on frozen OrbMol-v2, zero ASE).
+
+    Supports single-backbone fused `(E, F, H)` by reusing conservative `base(graph)` latents
+    inside `HIPOrb.features(..., base_out=predictions)`.
+    """
+
+    supports_fused_efh: bool = True
 
     def __init__(self, hip_orb_model: Any, *, device: str | torch.device = "cuda", **kwargs):
         super().__init__(device=device, **kwargs)
         self.hip = getattr(hip_orb_model, "hip", hip_orb_model)
+        base_params = list(self.hip.base.parameters()) if hasattr(self.hip.base, "parameters") else []
+        self.dtype = base_params[0].dtype if base_params else torch.get_default_dtype()
+        feat_fn = getattr(self.hip, "features", None)
+        head = getattr(self.hip, "head", None)
+        self._reuse_backbone = (
+            callable(feat_fn)
+            and callable(head)
+            and "base_out" in inspect.signature(feat_fn).parameters
+            and not hasattr(head, "backbone_mixture")
+        )
 
     @staticmethod
     def _head_kwargs_from_config(head_config: dict[str, Any]) -> dict[str, Any]:
@@ -701,8 +887,9 @@ class HIPOrbBackend(ChunkedBackend):
         from orb_models.common.atoms.batch.graph_batch import AtomGraphs
 
         dev = self.device
-        dtype = torch.get_default_dtype()
+        dtype = self.dtype
         sizes = [len(k[0]) for k in keys]
+        cpu_sizes = torch.tensor(sizes, dtype=torch.long, device="cpu")
         b = len(sizes)
         width = max(sizes)
         flat_idx = torch.tensor(
@@ -713,7 +900,7 @@ class HIPOrbBackend(ChunkedBackend):
         chunk_pos = positions[rows, :width].reshape(-1, 3)
         pos_cat = (chunk_pos if len(chunk_pos) == len(flat_idx) else chunk_pos.index_select(0, flat_idx)).to(
             device=dev, dtype=dtype
-        )
+        ).contiguous()
         z_cat = torch.tensor([z for numbers, _, _ in keys for z in numbers], dtype=torch.long, device=dev)
         n_node = torch.tensor(sizes, dtype=torch.long, device=dev)
         batch_idx = torch.arange(b, dtype=torch.long, device=dev).repeat_interleave(n_node)
@@ -724,16 +911,23 @@ class HIPOrbBackend(ChunkedBackend):
         max_nb = int(self.hip.adapter.max_num_neighbors)
         max_nb_t = torch.full_like(n_node, fill_value=max_nb)
 
-        edge_index, edge_vectors, unit_shifts, n_edge = graph_feat.batch_compute_pbc_radius_graph(
-            positions=pos_cat.contiguous(),
+        rg_fn = graph_feat.batch_compute_pbc_radius_graph
+        rg_params = inspect.signature(rg_fn).parameters
+        rg_kwargs: dict[str, Any] = dict(
+            positions=pos_cat,
             cells=cells,
             pbcs=pbcs,
-            radius=torch.tensor([radius], dtype=dtype, device=dev),
+            radius=radius,
             max_number_neighbors=max_nb_t,
             n_node=n_node,
             node_batch_index=batch_idx,
             device=dev,
         )
+        if "edge_method" in rg_params:
+            rg_kwargs["edge_method"] = "knn_scipy" if dev.type == "cpu" else None
+        if "float_dtype" in rg_params:
+            rg_kwargs["float_dtype"] = dtype
+        edge_index, edge_vectors, unit_shifts, n_edge = rg_fn(**rg_kwargs)
 
         node_feats = {
             "positions": pos_cat,
@@ -754,7 +948,7 @@ class HIPOrbBackend(ChunkedBackend):
         graph = AtomGraphs(
             senders=edge_index[0].long(),
             receivers=edge_index[1].long(),
-            n_node=n_node,
+            n_node=cpu_sizes,
             n_edge=n_edge,
             node_features=node_feats,
             edge_features=edge_feats,
@@ -768,27 +962,19 @@ class HIPOrbBackend(ChunkedBackend):
             radius=radius,
             max_num_neighbors=max_nb_t,
         )
+        graph.n_node = n_node
+        graph.node_batch_index = batch_idx
         graph._hip_known_molecular = True
-        return graph, sizes
+        return graph, sizes, cpu_sizes
 
-    @torch.enable_grad()
-    def _eval_ef_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
-        graph, sizes = self._to_graph(positions, rows, keys)
-        out = self.hip.base.predict(graph, split=False)
-        energies = out[self.hip.base.energy_name].detach().to(device=self.device, dtype=torch.float64).reshape(len(sizes))
+    def _pack_orb_forces(self, raw_forces: torch.Tensor, sizes: list[int], energies: torch.Tensor) -> torch.Tensor:
         width = max(sizes)
         forces = energies.new_zeros((len(sizes), width, 3))
-        for i, (f_i, n) in enumerate(zip(out[self.hip.base.grad_forces_name].detach().split(sizes), sizes, strict=True)):
+        for i, (f_i, n) in enumerate(zip(raw_forces.detach().split(sizes), sizes, strict=True)):
             forces[i, :n] = f_i.to(forces)
-        return energies, forces
+        return forces
 
-    def _eval_hess_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
-        from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
-
-        graph, sizes = self._to_graph(positions, rows, keys)
-        graph = refresh_message_vectors(canonical_message_graph(graph))
-        with torch.no_grad():
-            matrices = self.hip(graph)
+    def _pack_orb_hessians(self, matrices: Sequence[torch.Tensor], sizes: list[int]) -> torch.Tensor:
         width = 3 * max(sizes)
         hessians = torch.zeros((len(sizes), width, width), device=self.device, dtype=torch.float64)
         for i, (h_i, n) in enumerate(zip(matrices, sizes, strict=True)):
@@ -796,3 +982,51 @@ class HIPOrbBackend(ChunkedBackend):
             h = h_i.detach().to(hessians).reshape(d, d)
             hessians[i, :d, :d] = 0.5 * (h + h.mT)
         return hessians
+
+    @torch.enable_grad()
+    def _eval_ef_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
+        graph, sizes, _ = self._to_graph(positions, rows, keys)
+        out = self.hip.base.predict(graph, split=False)
+        energies = out[self.hip.base.energy_name].detach().to(device=self.device, dtype=torch.float64).reshape(len(sizes))
+        return energies, self._pack_orb_forces(out[self.hip.base.grad_forces_name], sizes, energies)
+
+    def _eval_hess_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
+        from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
+
+        graph, sizes, cpu_sizes = self._to_graph(positions, rows, keys)
+        with torch.no_grad():
+            if callable(getattr(self.hip, "features", None)) and callable(getattr(self.hip, "head", None)):
+                feat_params = inspect.signature(self.hip.features).parameters
+                feats = (
+                    self.hip.features(graph, sizes=cpu_sizes)
+                    if "sizes" in feat_params
+                    else self.hip.features(graph)
+                )
+                matrices = self.hip.head(feats)
+            else:
+                graph = refresh_message_vectors(canonical_message_graph(graph))
+                matrices = self.hip(graph)
+        return self._pack_orb_hessians(matrices, sizes)
+
+    @torch.enable_grad()
+    def _eval_efh_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
+        """Single-backbone fused (E, F, H) reusing conservative OrbMol-v2 latents."""
+        graph, sizes, cpu_sizes = self._to_graph(positions, rows, keys)
+        if self._reuse_backbone:
+            base = self.hip.base
+            predictions = base(graph)
+            heads = getattr(base, "heads", None)
+            if isinstance(heads, dict) and base.energy_name in heads and hasattr(heads[base.energy_name], "absolute_energy"):
+                raw_e = heads[base.energy_name].absolute_energy(predictions[base.energy_name], graph, fp64=True)
+            else:
+                raw_e = predictions[base.energy_name]
+            energies = raw_e.detach().to(device=self.device, dtype=torch.float64).reshape(len(sizes))
+            forces = self._pack_orb_forces(predictions[base.grad_forces_name], sizes, energies)
+            with torch.no_grad():
+                features = self.hip.features(graph, sizes=cpu_sizes, base_out=predictions)
+                matrices = self.hip.head(features)
+            return energies, forces, self._pack_orb_hessians(matrices, sizes)
+        # Fallback: compute Hessian before conservative forward mutates graph
+        hessians = self._eval_hess_chunk(batch, positions, rows, keys=keys)
+        energies, forces = self._eval_ef_chunk(batch, positions, rows, keys=keys)
+        return energies, forces, hessians

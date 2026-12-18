@@ -10,12 +10,23 @@ Everything runs vectorized on GPU across ragged batches of molecules with automa
 
 | Algorithm | Entry Point | Description |
 |---|---|---|
-| **Hessian Geometry Optimization** | `minimize(...)` | Eckart-projected trust-region shifted Newton–Marquardt with exact HIP Hessians and optional `monotonic=True` negative-curvature escape. |
-| **Restricted P-RFO Saddle Search** | `prfo_search(...)` / `SaddleSolver` | Batched mode-following Partitioned-RFO with exact secular descent solve, unstable-mode preference, image-work + Hessian-agreement acceptance, and higher-order saddle escape. |
+| **Hessian Geometry Optimization** | `minimize(...)` | Low-rank $O(6d^2)$ Eckart-projected shifted Newton–Marquardt with single-backbone fused $(E, F, H)$ and optional `monotonic=True` negative-curvature escape. |
+| **Restricted P-RFO Saddle Search** | `prfo_search(...)` / `SaddleSolver` | Batched mode-following Partitioned-RFO with exact secular descent solve, HIP-tolerant image-work acceptance, undamped Newton basin switch, higher-order saddle escape, opt-in `physics_prune=True`, and continuous-batch refill queuing (`max_batch=...` / `SaddleSolver.run_queue`). |
 | **Double-Ended Hessian NEB** | `neb_search(...)` | GPU-batched IDPP initialization, Henkelman–Jónsson improved upwind tangents, 2nd-order Hessian-preconditioned perpendicular relaxation ($P_\perp = P_{\text{rigid}} - \hat{t}\hat{t}^\top$), 1D RFO climbing, arc-length redistribution, and P-RFO polish. |
 | **Single-Ended Hessian NEB** | `single_ended_neb(...)` | Single-ended improvement over bare P-RFO: grows a valley-following band outward from a reactant minimum (along a driving direction or $\pm$ softest HIP eigenvectors) with Hessian-preconditioned perpendicular relaxation until crossing a ridge, optimizes the climbing string, and polishes with P-RFO. |
-| **Batched Hessian IRC** | `verify_irc(...)` | Mass-weighted $\pm\varepsilon$ imaginary-mode launch, exact quadratic exponential-flow IRC predictor steps with HIP Hessians, monotonic Newton–Marquardt descent to both minima, and bond-graph connectivity check. |
+| **Batched Hessian IRC** | `verify_irc(...)` | Mass-weighted $\pm\varepsilon$ imaginary-mode launch, exact quadratic exponential-flow IRC predictor steps with HIP Hessians, optional pre-IRC torsional mode screening (`screen_torsions=True`, `score_imaginary_mode`), monotonic Newton–Marquardt descent, and bond-graph connectivity check. |
 | **Frequencies & Thermo** | `vibrational_frequencies(...)`, `thermochemistry(...)`, `deduplicate(...)` | Mass-weighted Eckart-projected harmonic frequencies ($\text{cm}^{-1}$), batched Grimme quasi-RRHO thermochemistry ($ZPE, H, S, G$), and permutation/$E(3)$-invariant clustering. |
+
+### Large Systems (`hipo.large`)
+
+For macromolecules, proteins, and nanostructures ($N \sim 500\text{--}50{,}000+$ atoms) where dense $3N \times 3N$ Hessians are infeasible, import the separate `hipo.large` subpackage (also 100% pure PyTorch, zero `ase`/`numpy`/`scipy`):
+
+| Algorithm | Entry Point (`hipo.large`) | Description |
+|---|---|---|
+| **Sparse Block Hessian & Chunked HIP-UMA** | `SparseBlockHessian`, `SparseHIPUMABackend`, `FDHVPOperator` | GPU-resident sparse $3\times 3$-block Hessian with exact ASR and lazy CSR SpMV/SpMM, chunked sparse HIP-UMA assembly at configurable `readout_cutoff`, and matrix-free centered FD-HVP. |
+| **Krylov Geometry Relaxation** | `relax_large(..., method="knm" \| "knm_lbfgs")` | Krylov Newton–Marquardt (`(H^2 + \mu^2 I)^{-1/2}` spectral filter with zero-extra-matvec trust-region bisection) and KNM-Preconditioned L-BFGS. |
+| **Normal Mode Analysis** | `lanczos_nma(...)`, `davidson_nma(...)` | Standalone sparse Lanczos lowest-$k$ modes and **HIP-Davidson** (sparse HIP spectral Krylov preconditioner accelerating exact matrix-free FD-HVP modes to certified residual tolerance). |
+| **SLQ Vibrational Thermo** | `slq_thermo(...)` | Full-reorthogonalization Rademacher Stochastic Lanczos Quadrature for $O(N)$ ZPE, $U_{\text{vib}}$, $C_V$, specific heat $c_v$ (J/(g·K)), Grimme $S_{\text{qRRHO}}$, and $F_{\text{qRRHO}}$ with per-probe SEM and optional low-mode deflation. |
 
 ## Install
 
