@@ -155,7 +155,8 @@ def lanczos_nma(
         empty = torch.empty(0, device=dev, dtype=torch.float64)
         return NMAResult(empty, empty, torch.empty((dim, 0), device=dev, dtype=torch.float64), empty, True, 0, 0)
 
-    m = min(n_vib, max(k_eff + 20, 4 * k_eff) if m_steps is None else int(m_steps))
+    m = min(n_vib, max(160, 12 * k_eff) if m_steps is None else int(m_steps))
+    check_every = max(20, 2 * k_eff)
     gen = torch.Generator(device="cpu").manual_seed(seed)
     v0 = project_out(torch.randn(dim, generator=gen, dtype=torch.float64).to(dev), Q_mw)
     v0 = v0 / v0.norm().clamp_min(1e-15)
@@ -198,6 +199,17 @@ def lanczos_nma(
             v_cur = v_new / nrm
             beta_prev = 0.0
             continue
+        if actual_m >= k_eff + 8 and actual_m % check_every == 0 and actual_m < m:
+            T_chk = torch.zeros((actual_m, actual_m), device=dev, dtype=torch.float64)
+            idx_c = torch.arange(actual_m, device=dev)
+            T_chk[idx_c, idx_c] = alphas[:actual_m]
+            io_c = torch.arange(actual_m - 1, device=dev)
+            T_chk[io_c, io_c + 1] = betas[: actual_m - 1]
+            T_chk[io_c + 1, io_c] = betas[: actual_m - 1]
+            _, U_chk = torch.linalg.eigh(T_chk)
+            # Exact Lanczos residual bound: ||A v_i - theta_i v_i|| == beta_j * |U[-1, i]|
+            if float((beta * U_chk[-1, :k_eff].abs()).max().item()) <= tol:
+                break
         v_prev = v_cur
         v_cur = w / beta
         beta_prev = beta
