@@ -24,7 +24,7 @@ For macromolecules, proteins, and nanostructures ($N \sim 500\text{--}50{,}000+$
 | Algorithm | Entry Point (`hipo.large`) | Description |
 |---|---|---|
 | **Sparse Block Hessian & Chunked HIP-UMA** | `SparseBlockHessian`, `SparseHIPUMABackend`, `FDHVPOperator` | GPU-resident sparse $3\times 3$-block Hessian with exact ASR and lazy CSR SpMV/SpMM, chunked sparse HIP-UMA assembly at configurable `readout_cutoff`, and matrix-free centered FD-HVP. |
-| **Krylov Geometry Relaxation** | `relax_large(..., method="knm" \| "knm_lbfgs")` | Krylov Newton–Marquardt (`(H^2 + \mu^2 I)^{-1/2}` spectral filter with zero-extra-matvec trust-region bisection) and KNM-Preconditioned L-BFGS. |
+| **Krylov Geometry Relaxation** | `relax_large(..., method="rfo_lbfgs" \| "knm_lbfgs" \| "knm")` | Default `rfo_lbfgs` (asymmetric RFO spectral filter, per-atom diagonal outlier regularization, 1-step Strong-Wolfe expansion, and force-explosion guard), plus symmetric `knm_lbfgs` and `knm`. |
 | **Normal Mode Analysis** | `lanczos_nma(...)`, `davidson_nma(...)` | Standalone sparse Lanczos lowest-$k$ modes and **HIP-Davidson** (sparse HIP spectral Krylov preconditioner accelerating exact matrix-free FD-HVP modes to certified residual tolerance). |
 | **SLQ Vibrational Thermo** | `slq_thermo(...)` | Full-reorthogonalization Rademacher Stochastic Lanczos Quadrature for $O(N)$ ZPE, $U_{\text{vib}}$, $C_V$, specific heat $c_v$ (J/(g·K)), Grimme $S_{\text{qRRHO}}$, and $F_{\text{qRRHO}}$ with per-probe SEM and optional low-mode deflation. |
 

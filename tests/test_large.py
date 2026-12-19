@@ -124,7 +124,7 @@ def test_sparse_block_hessian_matvec_asr_and_fdhvp():
     assert fd_op.n_hvps == 1 and fd_op.n_force_evals == 2
 
 
-@pytest.mark.parametrize("method", ["knm", "knm_lbfgs"])
+@pytest.mark.parametrize("method", ["rfo_lbfgs", "knm_lbfgs", "knm"])
 def test_relax_large_knm_and_knm_lbfgs(method):
     numbers, pos0, springs = _make_spring_helix(n_atoms=16)
     masses = atomic_masses_for(numbers)
@@ -137,7 +137,7 @@ def test_relax_large_knm_and_knm_lbfgs(method):
     def eval_sp_h(p):
         # Slightly perturb the Hessian (simulating approximate HIP curvature) for knm_lbfgs realism
         h = _spring_dense_hessian(p, springs, anharmonic=2.0)
-        if method == "knm_lbfgs":
+        if method in {"knm_lbfgs", "rfo_lbfgs"}:
             h = 0.92 * h
         return SparseBlockHessian.from_dense(h, masses)
 

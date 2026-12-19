@@ -496,7 +496,7 @@ class SparseHIPUMABackend:
         *,
         charge: int = 0,
         spin: int = 1,
-        readout_cutoff: float = 8.0,
+        readout_cutoff: float = 6.0,
         msg_cutoff: float | None = None,
         chunk_edges: int = 65536,
         asr: bool = True,
