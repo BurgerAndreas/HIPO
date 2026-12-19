@@ -10,7 +10,7 @@ Usage:
   # Self-contained synthetic demo (zero downloads, runs in ~1 s on CPU or GPU):
   python examples/large_system.py
 
-  # Real large molecule / protein on GPU with auto-downloaded HIP-UMA v2:
+  # Real large molecule / protein on GPU with auto-downloaded HIP-UMA:
   python examples/large_system.py --xyz path/to/structure.xyz --charge 0 --spin 1 --readout-cutoff 8.0
 """
 

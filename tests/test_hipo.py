@@ -573,8 +573,8 @@ def test_chunked_backend_limits_and_hip_adapters(monkeypatch):
 
     # Verify default HF checkpoint constants & HIPOrb head_config translation
     assert hipo.DEFAULT_HIP_REPO == "andreasburger/hip"
-    assert hipo.DEFAULT_HIP_UMA_FILENAME == "hip-uma/omol25/v2/hip-uma-v2-cut20-dft/checkpoint.pt"
-    assert hipo.DEFAULT_HIP_ORB_FILENAME == "hip-orb/omol25/v2/hip-orb-v2-dft/head.pt"
+    assert hipo.DEFAULT_HIP_UMA_FILENAME == "hip-uma/omol25/hip-uma-dft/checkpoint.pt"
+    assert hipo.DEFAULT_HIP_ORB_FILENAME == "hip-orb/omol25/hip-orb-dft/head.pt"
     mapped = HIPOrbBackend._head_kwargs_from_config(
         {
             "latent_dim": 256,

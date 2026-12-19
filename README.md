@@ -38,14 +38,14 @@ uv pip install -e ".[dev]"
 
 ## Loading HIP Models
 
-### HIP-UMA (auto-download `hip-uma-v2-cut20-dft`)
+### HIP-UMA (auto-download `hip-uma-dft`)
 
 Install [`hip-uma`](https://github.com/BurgerAndreas/hip-uma) and `huggingface_hub`, and log in with `huggingface-cli login` (or set `HF_TOKEN`) with access to [`facebook/UMA`](https://huggingface.co/facebook/UMA) and [`andreasburger/hip`](https://huggingface.co/andreasburger/hip):
 
 ```python
 import hipo
 
-# Auto-downloads frozen UMA-S-1.2 + hip-uma-v2-cut20-dft (0 E/F drift, DFT-calibrated)
+# Auto-downloads frozen UMA-S-1.2 + hip-uma-dft (0 E/F drift, DFT-calibrated)
 backend = hipo.HIPUMABackend.from_pretrained(device="cuda", hip_precision="fp16")
 
 # Or load explicit local checkpoint files:
@@ -57,14 +57,14 @@ backend = hipo.HIPUMABackend.from_checkpoints(
 )
 ```
 
-### HIP-Orb (native pure-PyTorch, zero ASE, auto-download `hip-orb-v2-dft`)
+### HIP-Orb (native pure-PyTorch, zero ASE, auto-download `hip-orb-dft`)
 
 Install [`hip-orb`](https://github.com/BurgerAndreas/hip-orb) and `huggingface_hub`:
 
 ```python
 import hipo
 
-# Auto-downloads frozen OrbMol-v2 + hip-orb-v2-dft (0 E/F drift, DFT-calibrated)
+# Auto-downloads frozen OrbMol-v2 + hip-orb-dft (0 E/F drift, DFT-calibrated)
 backend = hipo.HIPOrbBackend.from_pretrained(device="cuda")
 
 # Or wrap an already-loaded HIPOrb model:
@@ -112,7 +112,7 @@ irc_res = hipo.verify_irc(
 ## Examples & Tests
 
 - [`examples/quickstart.py`](examples/quickstart.py) — zero-download analytic PES demo (runs in ~1 s on CPU or GPU).
-- [`examples/hip_uma_ts_search.py`](examples/hip_uma_ts_search.py) — full GPU TS-search workflow with auto-downloaded `hip-uma-v2-cut20-dft` (or `--backend orb` for `hip-orb-v2-dft`) on HCN ⇌ HNC and H₂CO ⇌ H₂ + CO.
+- [`examples/hip_uma_ts_search.py`](examples/hip_uma_ts_search.py) — full GPU TS-search workflow with auto-downloaded `hip-uma-dft` (or `--backend orb` for `hip-orb-dft`) on HCN ⇌ HNC and H₂CO ⇌ H₂ + CO.
 - [`examples/large_system.py`](examples/large_system.py) — `hipo.large` workflow (`relax_large`, `lanczos_nma`, `davidson_nma`, `slq_thermo`) with both a zero-download synthetic mode and `--xyz structure.xyz` for GPU `SparseHIPUMABackend`.
 
 ```bash
@@ -120,6 +120,6 @@ pytest -v
 python examples/quickstart.py
 python examples/large_system.py                     # synthetic hipo.large demo
 python examples/large_system.py --xyz protein.xyz   # GPU SparseHIPUMABackend
-python examples/hip_uma_ts_search.py                # HIP-UMA v2 default
-python examples/hip_uma_ts_search.py --backend orb  # HIP-Orb v2 default
+python examples/hip_uma_ts_search.py                # HIP-UMA default
+python examples/hip_uma_ts_search.py --backend orb  # HIP-Orb default
 ```

@@ -1,12 +1,12 @@
-"""End-to-end GPU transition-state search with HIP-UMA v2 or HIP-Orb v2 (auto-downloaded from HF).
+"""End-to-end GPU transition-state search with HIP-UMA or HIP-Orb (auto-downloaded from HF).
 
 Runs a ragged batch of two classic reactions on GPU:
   1. HCN <-> HNC 1,2-hydrogen shift (3 atoms)
   2. H2CO <-> H2 + CO concerted molecular elimination (4 atoms)
 
 Default DFT-calibrated frozen-backbone checkpoints (0 E/F drift):
-  - HIP-UMA: andreasburger/hip :: hip-uma/omol25/v2/hip-uma-v2-cut20-dft/checkpoint.pt
-  - HIP-Orb: andreasburger/hip :: hip-orb/omol25/v2/hip-orb-v2-dft/head.pt
+  - HIP-UMA: andreasburger/hip :: hip-uma/omol25/hip-uma-dft/checkpoint.pt
+  - HIP-Orb: andreasburger/hip :: hip-orb/omol25/hip-orb-dft/head.pt
 
 Usage:
   python examples/hip_uma_ts_search.py

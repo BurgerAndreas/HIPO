@@ -19,8 +19,8 @@ import torch
 from .geom import atomic_masses_for
 
 DEFAULT_HIP_REPO = "andreasburger/hip"
-DEFAULT_HIP_UMA_FILENAME = "hip-uma/omol25/v2/hip-uma-v2-cut20-dft/checkpoint.pt"
-DEFAULT_HIP_ORB_FILENAME = "hip-orb/omol25/v2/hip-orb-v2-dft/head.pt"
+DEFAULT_HIP_UMA_FILENAME = "hip-uma/omol25/hip-uma-dft/checkpoint.pt"
+DEFAULT_HIP_ORB_FILENAME = "hip-orb/omol25/hip-orb-dft/head.pt"
 
 
 @dataclass
@@ -486,7 +486,7 @@ class HIPUMABackend(ChunkedBackend):
         tf32: bool = True,
         **kwargs,
     ) -> HIPUMABackend:
-        """Load frozen UMA-S-1.2 + HIP-UMA v2 head (default: hip-uma-v2-cut20-dft, 0 E/F drift).
+        """Load frozen UMA-S-1.2 + HIP-UMA head (default: hip-uma-dft, 0 E/F drift).
 
         Auto-downloads from Hugging Face (`facebook/UMA` and `andreasburger/hip`) unless
         local `uma_checkpoint` / `hip_checkpoint` paths are passed.
@@ -839,9 +839,9 @@ class HIPOrbBackend(ChunkedBackend):
         precision: str = "float32-high",
         **kwargs,
     ) -> HIPOrbBackend:
-        """Load frozen OrbMol-v2 + HIP-Orb v2 head (default: hip-orb-v2-dft, 0 E/F drift).
+        """Load frozen OrbMol-v2 + HIP-Orb head (default: hip-orb-dft, 0 E/F drift).
 
-        Auto-downloads OrbMol-v2 and `andreasburger/hip` (`hip-orb/omol25/v2/hip-orb-v2-dft/head.pt`)
+        Auto-downloads OrbMol-v2 and `andreasburger/hip` (`hip-orb/omol25/hip-orb-dft/head.pt`)
         unless local `orb_weights` / `head_checkpoint` paths are provided.
         """
         from hip_orb.model import HIPOrb
