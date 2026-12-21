@@ -57,17 +57,25 @@ backend = hipo.HIPUMABackend.from_checkpoints(
 )
 ```
 
-### HIP-Orb (native pure-PyTorch, zero ASE, auto-download `hip-orb-dft`)
+### HIP-Orb (native pure-PyTorch, zero ASE, auto-download 1M `hip-orb-dft`)
 
 Install [`hip-orb`](https://github.com/BurgerAndreas/hip-orb) and `huggingface_hub`:
 
 ```python
 import hipo
 
-# Auto-downloads frozen OrbMol-v2 + hip-orb-dft (0 E/F drift, DFT-calibrated)
+# Auto-downloads frozen OrbMol-v2 + 1M hip-orb-dft (`CartesianTensorHIPOrb` + `RigidProjection`, 0 E/F drift)
 backend = hipo.HIPOrbBackend.from_pretrained(device="cuda")
 
-# Or wrap an already-loaded HIPOrb model:
+# Or load explicit local checkpoint files (or disable RigidProjection):
+backend = hipo.HIPOrbBackend.from_pretrained(
+    orb_weights="/path/to/orbmol-v2.ckpt",
+    head_checkpoint="/path/to/head.pt",
+    device="cuda",
+    apply_rigid_projection=True,
+)
+
+# Or wrap an already-loaded CartesianTensorHIPOrb / HIPOrbPredictor / HIPOrb instance:
 backend = hipo.HIPOrbBackend(hip_orb_model, device="cuda")
 ```
 

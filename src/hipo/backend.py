@@ -791,24 +791,69 @@ class HIPUMABackend(ChunkedBackend):
         return energies, forces, self._unpack_flat_hessians(flat, sizes)
 
 
-class HIPOrbBackend(ChunkedBackend):
-    """Native pure-PyTorch GPU backend for HIP-Orb (HIPOrb head on frozen OrbMol-v2, zero ASE).
+@dataclass
+class _CapturedOrbEqFeatures:
+    """Captured frozen OrbMol-v2 latents from a single conservative forward pass."""
 
-    Supports single-backbone fused `(E, F, H)` by reusing conservative `base(graph)` latents
-    inside `HIPOrb.features(..., base_out=predictions)`.
+    orb_node_layers: list[torch.Tensor]
+    edges: torch.Tensor
+    senders: torch.Tensor
+    receivers: torch.Tensor
+    positions: torch.Tensor
+    atomic_numbers: torch.Tensor
+    charges: torch.Tensor
+    per_atom_energy: torch.Tensor
+    sizes: torch.Tensor
+    constant: float
+    sigma: Any
+    total_charge: torch.Tensor | None
+    spin_multiplicity: torch.Tensor | None
+    zbl_module: Any
+    packed_layout: dict[str, Any] | None = None
+
+
+class HIPOrbBackend(ChunkedBackend):
+    """Native pure-PyTorch GPU backend for HIP-Orb (`CartesianTensorHIPOrb`, `EquivariantHIPOrb`, or `HIPOrb`).
+
+    Supports single-backbone fused `(E, F, H)` by capturing last-K OrbMol-v2 GNN latents during the
+    conservative energy/force forward pass, and applies batched force-consistent `RigidProjection`
+    automatically when a projection variance table is bundled in the checkpoint (as in 1M `hip-orb-dft`).
     """
 
     supports_fused_efh: bool = True
 
-    def __init__(self, hip_orb_model: Any, *, device: str | torch.device = "cuda", **kwargs):
+    def __init__(
+        self,
+        hip_orb_model: Any,
+        *,
+        projector: Any | None = None,
+        device: str | torch.device = "cuda",
+        **kwargs,
+    ):
         super().__init__(device=device, **kwargs)
-        self.hip = getattr(hip_orb_model, "hip", hip_orb_model)
+        if projector is None:
+            projector = getattr(hip_orb_model, "projector", getattr(hip_orb_model, "_rigid_projector", None))
+        if hasattr(hip_orb_model, "model") and not hasattr(hip_orb_model, "base"):
+            inner = hip_orb_model.model
+        else:
+            inner = getattr(hip_orb_model, "hip", hip_orb_model)
+        self.hip = inner
+        self.projector = projector.to(self.device).eval() if isinstance(projector, torch.nn.Module) else projector
         base_params = list(self.hip.base.parameters()) if hasattr(self.hip.base, "parameters") else []
         self.dtype = base_params[0].dtype if base_params else torch.get_default_dtype()
         feat_fn = getattr(self.hip, "features", None)
         head = getattr(self.hip, "head", None)
+        base_model = getattr(getattr(self.hip, "base", None), "model", None)
+        self._is_eq = bool(
+            head is not None
+            and hasattr(head, "num_orb_layers")
+            and base_model is not None
+            and hasattr(base_model, "gnn_stacks")
+            and callable(head)
+        )
         self._reuse_backbone = (
-            callable(feat_fn)
+            not self._is_eq
+            and callable(feat_fn)
             and callable(head)
             and "base_out" in inspect.signature(feat_fn).parameters
             and not hasattr(head, "backbone_mixture")
@@ -816,7 +861,7 @@ class HIPOrbBackend(ChunkedBackend):
 
     @staticmethod
     def _head_kwargs_from_config(head_config: dict[str, Any]) -> dict[str, Any]:
-        """Map a saved `head_config` dict back to `HIPOrb.pretrained(...)` constructor kwargs."""
+        """Map a legacy `HIPOrb` `head_config` dict back to `HIPOrb.pretrained(...)` constructor kwargs."""
         options = {k: v for k, v in head_config.items() if k not in {"latent_dim", "extra_orb_initialization"}}
         if "extra_orb_initialization" in head_config:
             init_mode = head_config["extra_orb_initialization"]
@@ -836,16 +881,16 @@ class HIPOrbBackend(ChunkedBackend):
         revision: str | None = None,
         cache_dir: str | Path | None = None,
         expected_sha256: str | None = None,
-        precision: str = "float32-high",
+        precision: str = "float32-highest",
+        apply_rigid_projection: bool = True,
+        rigid_projection_steps: int = 6,
         **kwargs,
     ) -> HIPOrbBackend:
-        """Load frozen OrbMol-v2 + HIP-Orb head (default: hip-orb-dft, 0 E/F drift).
+        """Load frozen OrbMol-v2 + HIP-Orb head (default: 1M `hip-orb-dft`, 0 E/F drift).
 
         Auto-downloads OrbMol-v2 and `andreasburger/hip` (`hip-orb/omol25/hip-orb-dft/head.pt`)
         unless local `orb_weights` / `head_checkpoint` paths are provided.
         """
-        from hip_orb.model import HIPOrb
-
         if head_checkpoint is None:
             from huggingface_hub import hf_hub_download
 
@@ -859,7 +904,11 @@ class HIPOrbBackend(ChunkedBackend):
                 )
             )
         else:
-            head_path = Path(head_checkpoint)
+            raw_head = str(head_checkpoint)
+            if raw_head.endswith("+proj"):
+                apply_rigid_projection = True
+                raw_head = raw_head[:-5]
+            head_path = Path(raw_head)
 
         if expected_sha256 is not None:
             with head_path.open("rb") as fh:
@@ -867,19 +916,92 @@ class HIPOrbBackend(ChunkedBackend):
             if digest != expected_sha256:
                 raise ValueError(f"HIP-Orb checkpoint SHA-256 mismatch: expected {expected_sha256}, got {digest}")
 
-        saved = torch.load(head_path, map_location="cpu", weights_only=True)
-        head_kwargs = cls._head_kwargs_from_config(saved["head_config"])
-        model = HIPOrb.pretrained(
-            device=str(device),
-            precision=precision,
-            weights_path=str(orb_weights) if orb_weights is not None else None,
-            **head_kwargs,
-        )
-        if model.head.config != saved["head_config"]:
-            raise ValueError("HIP-Orb head architecture does not match checkpoint head_config")
-        model.head.load_state_dict(saved["head"], strict=True)
+        saved = torch.load(head_path, map_location="cpu", weights_only=False)
+        hc = dict(saved["head_config"])
+        head_type = hc.get("head_type", "legacy")
+        weights_arg = str(orb_weights) if orb_weights is not None else None
+        projector = None
+
+        if head_type in {"cartesian_tensor_o3", "equivariant_so2_l2", "equivariant_so2"}:
+            if precision == "float32-highest" and torch.device(device).type == "cuda":
+                torch.backends.cuda.matmul.allow_tf32 = False
+                torch.backends.cudnn.allow_tf32 = False
+                torch.set_float32_matmul_precision("highest")
+
+            if head_type == "cartesian_tensor_o3":
+                from hip_orb.cartesian_tensor_head import CartesianTensorHIPOrb as ModelCls
+
+                cand_extra = {
+                    "readout_version": int(hc.get("readout_version", 1)),
+                    "born_huang_basis": bool(hc.get("born_huang_basis", False)),
+                    "charge_response_v2": bool(hc.get("charge_response_v2", False)),
+                    "num_angular_channels": int(hc.get("num_angular_channels", 8)),
+                }
+            else:
+                from hip_orb.equivariant_head import EquivariantHIPOrb as ModelCls
+
+                cand_extra = {}
+
+            init_params = inspect.signature(ModelCls.__init__).parameters
+            extra_hc = {k: v for k, v in cand_extra.items() if k in init_params}
+            model = ModelCls.pretrained(
+                device=str(device),
+                precision=precision,
+                weights_path=weights_arg,
+                channels=int(hc["channels"]),
+                num_layers=int(hc["num_layers"]),
+                msg_cutoff=float(hc["msg_cutoff"]),
+                readout_cutoff=float(hc["cutoff"]),
+                decay_scale=float(hc["decay_scale"]),
+                charge_flux_cutoff=float(hc["charge_flux_cutoff"]),
+                use_charge_flux=bool(hc["use_charge_flux"]),
+                use_zbl=bool(hc["use_zbl"]),
+                num_orb_layers=int(hc["num_orb_layers"]),
+                readout_hidden=int(hc["readout_hidden"]),
+                use_bf16_gemms=False,
+                **extra_hc,
+            )
+            if precision == "float32-highest" and torch.device(device).type == "cuda":
+                torch.backends.cuda.matmul.allow_tf32 = False
+                torch.backends.cudnn.allow_tf32 = False
+                torch.set_float32_matmul_precision("highest")
+
+            model.head.load_state_dict(saved["head"], strict=True)
+            if saved.get("ema") is not None and "shadow" in saved["ema"]:
+                shadow = saved["ema"]["shadow"]
+                with torch.no_grad():
+                    for name, param in model.head.named_parameters():
+                        if name in shadow:
+                            param.copy_(shadow[name].to(device=device, dtype=param.dtype))
+            if saved.get("base") is not None:
+                model.base.load_state_dict(saved["base"], strict=True)
+                if saved.get("base_ema") is not None and "shadow" in saved["base_ema"]:
+                    bshadow = saved["base_ema"]["shadow"]
+                    with torch.no_grad():
+                        for name, param in model.base.named_parameters():
+                            if name in bshadow:
+                                param.copy_(bshadow[name].to(device=device, dtype=param.dtype))
+
+            if apply_rigid_projection and saved.get("table") is not None:
+                from hip_orb.rigid_projection import RigidProjection
+
+                projector = RigidProjection(saved["table"], steps=int(rigid_projection_steps)).to(device).eval()
+        else:
+            from hip_orb.model import HIPOrb
+
+            head_kwargs = cls._head_kwargs_from_config(hc)
+            model = HIPOrb.pretrained(
+                device=str(device),
+                precision=precision,
+                weights_path=weights_arg,
+                **head_kwargs,
+            )
+            if model.head.config != hc:
+                raise ValueError("HIP-Orb head architecture does not match checkpoint head_config")
+            model.head.load_state_dict(saved["head"], strict=True)
+
         model.requires_grad_(False).eval()
-        return cls(model, device=device, **kwargs)
+        return cls(model, projector=projector, device=device, **kwargs)
 
     def _to_graph(self, positions: torch.Tensor, rows: torch.Tensor, keys):
         """Construct Orb `AtomGraphs` directly on device from PyTorch tensors without ASE."""
@@ -974,7 +1096,11 @@ class HIPOrbBackend(ChunkedBackend):
             forces[i, :n] = f_i.to(forces)
         return forces
 
-    def _pack_orb_hessians(self, matrices: Sequence[torch.Tensor], sizes: list[int]) -> torch.Tensor:
+    def _pack_orb_hessians(self, matrices: Any, sizes: list[int]) -> torch.Tensor:
+        if isinstance(matrices, dict):
+            matrices = matrices["hessian"]
+        if isinstance(matrices, torch.Tensor):
+            matrices = [matrices]
         width = 3 * max(sizes)
         hessians = torch.zeros((len(sizes), width, width), device=self.device, dtype=torch.float64)
         for i, (h_i, n) in enumerate(zip(matrices, sizes, strict=True)):
@@ -982,6 +1108,114 @@ class HIPOrbBackend(ChunkedBackend):
             h = h_i.detach().to(hessians).reshape(d, d)
             hessians[i, :d, :d] = 0.5 * (h + h.mT)
         return hessians
+
+    @torch.no_grad()
+    def _apply_projector(
+        self,
+        hessians: torch.Tensor,
+        batch: Batch,
+        positions: torch.Tensor,
+        forces: torch.Tensor,
+        rows: torch.Tensor,
+        sizes: list[int],
+    ) -> torch.Tensor:
+        if self.projector is None:
+            return hessians
+        by_n: dict[int, list[int]] = {}
+        for row, n in enumerate(sizes):
+            by_n.setdefault(int(n), []).append(row)
+        for n, rows_n in by_n.items():
+            d = 3 * n
+            idx_t = torch.tensor(rows_n, dtype=torch.long, device=self.device)
+            chunk_rows = rows.index_select(0, idx_t)
+            h_b = hessians.index_select(0, idx_t)[:, :d, :d].to(dtype=torch.float64)
+            pos_b = positions.index_select(0, chunk_rows)[:, :n].to(device=self.device, dtype=torch.float64)
+            f_b = forces.index_select(0, idx_t)[:, :n].to(device=self.device, dtype=torch.float64)
+            z_b = batch.numbers.index_select(0, chunk_rows)[:, :n].to(device=self.device, dtype=torch.long)
+            hp_b = self.projector(h_b, pos_b, f_b, z_b).to(dtype=torch.float64)
+            hessians[idx_t, :d, :d] = 0.5 * (hp_b + hp_b.mT)
+        return hessians
+
+    @staticmethod
+    def _extract_orb_energy(base: Any, predictions: dict[str, Any], graph: Any) -> torch.Tensor:
+        heads = getattr(base, "heads", None)
+        if heads is not None and hasattr(heads, "__contains__") and base.energy_name in heads:
+            ehead = heads[base.energy_name]
+            if hasattr(ehead, "absolute_energy"):
+                return ehead.absolute_energy(predictions[base.energy_name], graph, fp64=True)
+        return predictions[base.energy_name]
+
+    @torch.enable_grad()
+    def _predict_ef_and_eq_features(self, graph, sizes: list[int], cpu_sizes: torch.Tensor):
+        """Single OrbMol-v2 GNN pass computing conservative E/F and capturing last-K node/edge latents."""
+        base = self.hip.base
+        k_layers = int(self.hip.head.num_orb_layers)
+        gns = base.model
+        n_stacks = len(gns.gnn_stacks)
+        captured_nodes: list[torch.Tensor] = []
+        captured_edges: list[torch.Tensor | None] = [None]
+        handles = []
+        for idx in range(n_stacks - k_layers, n_stacks):
+            is_last = idx == (n_stacks - 1)
+
+            def _make_hook(last_flag: bool):
+                def _hook(_mod, _inp, out):
+                    captured_nodes.append(out[0].detach())
+                    if last_flag:
+                        captured_edges[0] = out[1].detach()
+
+                return _hook
+
+            handles.append(gns.gnn_stacks[idx].register_forward_hook(_make_hook(is_last)))
+        try:
+            predictions = base(graph)
+            raw_e = self._extract_orb_energy(base, predictions, graph)
+            energies = raw_e.detach().to(device=self.device, dtype=torch.float64).reshape(len(sizes))
+            forces = self._pack_orb_forces(predictions[base.grad_forces_name], sizes, energies)
+        finally:
+            for h in handles:
+                h.remove()
+
+        if len(captured_nodes) != k_layers or captured_edges[0] is None:
+            raise RuntimeError(f"Expected {k_layers} captured Orb GNN layers, got {len(captured_nodes)}")
+
+        with torch.no_grad():
+            nodes_final = captured_nodes[-1]
+            edges_final = captured_edges[0]
+            q_lat = base.heads["latent_charges"](nodes_final, graph)
+            ehead = base.heads[base.energy_name]
+            e_atom = ehead.normalizer.inverse(
+                ehead.mlp(torch.cat((nodes_final, q_lat), dim=-1)).squeeze(-1)
+            ).detach()
+            charges = q_lat.reshape(-1).detach()
+            if getattr(self.hip, "pure_geometry_only", False):
+                captured_nodes = [torch.zeros_like(x) for x in captured_nodes]
+                edges_final = torch.zeros_like(edges_final)
+                charges = torch.zeros_like(charges)
+                e_atom = torch.zeros_like(e_atom)
+            coulomb = base.coulomb_module
+            zbl_mod = (
+                getattr(base, "pair_repulsion_fn", None)
+                if getattr(base, "pair_repulsion", False)
+                else None
+            )
+            eq_feat = _CapturedOrbEqFeatures(
+                orb_node_layers=captured_nodes,
+                edges=edges_final,
+                senders=graph.senders,
+                receivers=graph.receivers,
+                positions=graph.node_features["positions"].detach(),
+                atomic_numbers=graph.node_features["atomic_numbers"].detach(),
+                charges=charges,
+                per_atom_energy=e_atom,
+                sizes=cpu_sizes,
+                constant=float(coulomb.coulomb_constant),
+                sigma=coulomb.direct_coulomb_erf_damping_sigma,
+                total_charge=graph.system_features.get("total_charge"),
+                spin_multiplicity=graph.system_features.get("spin_multiplicity"),
+                zbl_module=zbl_mod,
+            )
+        return energies, forces, eq_feat
 
     @torch.enable_grad()
     def _eval_ef_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
@@ -991,6 +1225,14 @@ class HIPOrbBackend(ChunkedBackend):
         return energies, self._pack_orb_forces(out[self.hip.base.grad_forces_name], sizes, energies)
 
     def _eval_hess_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
+        if self.projector is not None and self._is_eq:
+            graph, sizes, cpu_sizes = self._to_graph(positions, rows, keys)
+            _, forces, eq_feat = self._predict_ef_and_eq_features(graph, sizes, cpu_sizes)
+            with torch.no_grad():
+                matrices = self.hip.head(eq_feat)
+            hessians = self._pack_orb_hessians(matrices, sizes)
+            return self._apply_projector(hessians, batch, positions, forces, rows, sizes)
+
         from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
 
         graph, sizes, cpu_sizes = self._to_graph(positions, rows, keys)
@@ -1006,26 +1248,33 @@ class HIPOrbBackend(ChunkedBackend):
             else:
                 graph = refresh_message_vectors(canonical_message_graph(graph))
                 matrices = self.hip(graph)
-        return self._pack_orb_hessians(matrices, sizes)
+        hessians = self._pack_orb_hessians(matrices, sizes)
+        if self.projector is not None:
+            _, forces = self._eval_ef_chunk(batch, positions, rows, keys=keys)
+            hessians = self._apply_projector(hessians, batch, positions, forces, rows, sizes)
+        return hessians
 
     @torch.enable_grad()
     def _eval_efh_chunk(self, batch: Batch, positions: torch.Tensor, rows: torch.Tensor, *, keys):
         """Single-backbone fused (E, F, H) reusing conservative OrbMol-v2 latents."""
         graph, sizes, cpu_sizes = self._to_graph(positions, rows, keys)
+        if self._is_eq:
+            energies, forces, eq_feat = self._predict_ef_and_eq_features(graph, sizes, cpu_sizes)
+            with torch.no_grad():
+                matrices = self.hip.head(eq_feat)
+            hessians = self._pack_orb_hessians(matrices, sizes)
+            return energies, forces, self._apply_projector(hessians, batch, positions, forces, rows, sizes)
         if self._reuse_backbone:
             base = self.hip.base
             predictions = base(graph)
-            heads = getattr(base, "heads", None)
-            if isinstance(heads, dict) and base.energy_name in heads and hasattr(heads[base.energy_name], "absolute_energy"):
-                raw_e = heads[base.energy_name].absolute_energy(predictions[base.energy_name], graph, fp64=True)
-            else:
-                raw_e = predictions[base.energy_name]
+            raw_e = self._extract_orb_energy(base, predictions, graph)
             energies = raw_e.detach().to(device=self.device, dtype=torch.float64).reshape(len(sizes))
             forces = self._pack_orb_forces(predictions[base.grad_forces_name], sizes, energies)
             with torch.no_grad():
                 features = self.hip.features(graph, sizes=cpu_sizes, base_out=predictions)
                 matrices = self.hip.head(features)
-            return energies, forces, self._pack_orb_hessians(matrices, sizes)
+            hessians = self._pack_orb_hessians(matrices, sizes)
+            return energies, forces, self._apply_projector(hessians, batch, positions, forces, rows, sizes)
         # Fallback: compute Hessian before conservative forward mutates graph
         hessians = self._eval_hess_chunk(batch, positions, rows, keys=keys)
         energies, forces = self._eval_ef_chunk(batch, positions, rows, keys=keys)

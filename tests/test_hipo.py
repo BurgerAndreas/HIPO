@@ -743,6 +743,97 @@ def test_fused_efh_single_backbone_uma_and_orb(monkeypatch):
     torch.testing.assert_close(f_o[0, :2], -x2[0, :2], atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(h_o[0, :6, :6], 2.0 * torch.eye(6, dtype=torch.float64))
 
+    # CartesianTensorHIPOrb (1M V2) single-pass GNN hook fusion + batched RigidProjection
+    eq_base_calls = 0
+
+    class _FakeGNNStack(torch.nn.Module):
+        def forward(self, nodes, edges):
+            return nodes + 1.0, edges + 0.5
+
+    class _FakeLatentChargesHead(torch.nn.Module):
+        def forward(self, nodes, graph):
+            return torch.zeros((len(nodes), 1), dtype=nodes.dtype)
+
+    class _FakeEnergyHead(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.normalizer = SimpleNamespace(inverse=lambda x: x)
+            self.mlp = lambda x: torch.zeros((len(x), 1), dtype=x.dtype)
+
+        def absolute_energy(self, raw_e, graph, fp64=True):
+            # Offset by -100.0 * n_node so ModuleDict dispatch (non-dict!) is verified against predict()
+            out = raw_e - 100.0 * graph.n_node.to(raw_e.dtype)
+            return out.to(torch.float64 if fp64 else raw_e.dtype)
+
+    class _FakeEqOrbBase(torch.nn.Module):
+        energy_name = "energy"
+        grad_forces_name = "forces"
+
+        def __init__(self):
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1, dtype=torch.float32))
+            self.model = SimpleNamespace(gnn_stacks=torch.nn.ModuleList([_FakeGNNStack() for _ in range(4)]))
+            self.heads = torch.nn.ModuleDict(
+                {"latent_charges": _FakeLatentChargesHead(), "energy": _FakeEnergyHead()}
+            )
+            self.coulomb_module = SimpleNamespace(coulomb_constant=14.3996, direct_coulomb_erf_damping_sigma=None)
+            self.pair_repulsion = False
+
+        def predict(self, graph, split=False):
+            preds = self(graph)
+            return {
+                "energy": self.heads["energy"].absolute_energy(preds["energy"], graph, fp64=True),
+                "forces": preds["forces"],
+            }
+
+        def forward(self, graph):
+            nonlocal eq_base_calls
+            eq_base_calls += 1
+            n_tot = len(graph.node_features["positions"])
+            nodes = torch.zeros((n_tot, 8), dtype=torch.float32)
+            edges = torch.zeros((max(1, len(graph.senders)), 8), dtype=torch.float32)
+            for stack in self.model.gnn_stacks:
+                nodes, edges = stack(nodes, edges)
+            return {
+                "energy": graph.n_node.to(torch.float32),
+                "forces": -graph.node_features["positions"].clone(),
+            }
+
+    class _FakeCartesianHead(torch.nn.Module):
+        num_orb_layers = 3
+
+        def forward(self, feat):
+            assert len(feat.orb_node_layers) == 3
+            # Verify last-3 stacks captured outputs 2.0, 3.0, 4.0 and final edges 2.0
+            assert float(feat.orb_node_layers[0][0, 0]) == 2.0
+            assert float(feat.orb_node_layers[-1][0, 0]) == 4.0
+            assert float(feat.edges[0, 0]) == 2.0
+            return [torch.eye(3 * int(n), dtype=torch.float32) * float(n) for n in feat.sizes.tolist()]
+
+    proj_calls = []
+
+    class _FakeProjector(torch.nn.Module):
+        def forward(self, h_b, pos_b, f_b, z_b):
+            proj_calls.append((tuple(h_b.shape), tuple(pos_b.shape), tuple(f_b.shape), tuple(z_b.shape)))
+            return h_b + 0.25 * torch.eye(h_b.shape[-1], dtype=h_b.dtype, device=h_b.device)
+
+    eq_hip = SimpleNamespace(
+        adapter=SimpleNamespace(radius=6.0, max_num_neighbors=20),
+        base=_FakeEqOrbBase(),
+        head=_FakeCartesianHead(),
+    )
+    orb_eq = HIPOrbBackend(eq_hip, projector=_FakeProjector(), device="cpu")
+    assert orb_eq._is_eq is True
+    e_ef_only, _ = orb_eq.evaluate_energy_forces(b2, x2)
+    eq_base_calls = 0
+    e_eq, f_eq, h_eq = orb_eq.evaluate_energy_forces_and_hessians(b2, x2)
+    assert eq_base_calls == 1 and orb_eq.stats.fused_batches == 1
+    torch.testing.assert_close(e_eq, e_ef_only)
+    assert e_eq.tolist() == [-198.0, -297.0]
+    assert len(proj_calls) == 2
+    torch.testing.assert_close(h_eq[0, :6, :6], 2.25 * torch.eye(6, dtype=torch.float64))
+    torch.testing.assert_close(h_eq[1, :9, :9], 3.25 * torch.eye(9, dtype=torch.float64))
+
 
 def test_prfo_refill_queue_and_physics_prune():
     backend = AnalyticBackend(_proton_transfer_pes, device="cpu")
