@@ -40,7 +40,7 @@ uv pip install -e ".[dev]"
 
 ### HIP-UMA (auto-download `hip-uma-dft`)
 
-Install [`hip-uma`](https://github.com/BurgerAndreas/hip-uma) and `huggingface_hub`, and log in with `huggingface-cli login` (or set `HF_TOKEN`) with access to [`facebook/UMA`](https://huggingface.co/facebook/UMA) and [`andreasburger/hip`](https://huggingface.co/andreasburger/hip):
+Install [`hip-uma`](https://github.com/BurgerAndreas/hip-uma) and `huggingface_hub`, and log in with `hf auth login` (or set `HF_TOKEN`) after accepting access to [`facebook/UMA`](https://huggingface.co/facebook/UMA) and [`andreasburger/HIP-UMA-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-UMA-OMol25).
 
 ```python
 import hipo
@@ -59,7 +59,7 @@ backend = hipo.HIPUMABackend.from_checkpoints(
 
 ### HIP-Orb (native pure-PyTorch, zero ASE, auto-download 1M `hip-orb-dft`)
 
-Install [`hip-orb`](https://github.com/BurgerAndreas/hip-orb) and `huggingface_hub`:
+Install [`hip-orb`](https://github.com/BurgerAndreas/hip-orb) and `huggingface_hub`, and log in with `hf auth login` after accepting access to [`andreasburger/HIP-OrbMol-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-OrbMol-OMol25).
 
 ```python
 import hipo

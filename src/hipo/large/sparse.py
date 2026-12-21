@@ -10,7 +10,11 @@ from typing import Any, Callable
 
 import torch
 
-from ..backend import DEFAULT_HIP_REPO, DEFAULT_HIP_UMA_FILENAME
+from ..backend import (
+    DEFAULT_HIP_REPO_TYPE,
+    DEFAULT_HIP_UMA_FILENAME,
+    DEFAULT_HIP_UMA_REPO,
+)
 from ..geom import atomic_masses_for
 
 
@@ -335,9 +339,9 @@ class SparseHIPUMABackend:
         device: str = "cuda",
         hip_checkpoint: str | Path | None = None,
         uma_checkpoint: str | Path | None = None,
-        hip_repo_id: str = DEFAULT_HIP_REPO,
+        hip_repo_id: str = DEFAULT_HIP_UMA_REPO,
         hip_filename: str = DEFAULT_HIP_UMA_FILENAME,
-        hip_repo_type: str = "model",
+        hip_repo_type: str = DEFAULT_HIP_REPO_TYPE,
         revision: str | None = None,
         cache_dir: str | Path | None = None,
         expected_sha256: str | None = None,
@@ -404,6 +408,7 @@ class SparseHIPUMABackend:
                 "head_readout_cutoff",
                 "head_readout_radial",
                 "head_readout_envelope_scale",
+                "head_readout_taper_fraction",
                 "head_structural_asr",
             ):
                 if opt_key in saved and saved[opt_key] is not None:

@@ -8,8 +8,11 @@ import torch
 
 from .backend import (
     DEFAULT_HIP_ORB_FILENAME,
+    DEFAULT_HIP_ORB_REPO,
     DEFAULT_HIP_REPO,
+    DEFAULT_HIP_REPO_TYPE,
     DEFAULT_HIP_UMA_FILENAME,
+    DEFAULT_HIP_UMA_REPO,
     AnalyticBackend,
     Batch,
     ChunkedBackend,
@@ -117,8 +120,11 @@ __all__ = [
     "Batch",
     "ChunkedBackend",
     "DEFAULT_HIP_ORB_FILENAME",
+    "DEFAULT_HIP_ORB_REPO",
     "DEFAULT_HIP_REPO",
+    "DEFAULT_HIP_REPO_TYPE",
     "DEFAULT_HIP_UMA_FILENAME",
+    "DEFAULT_HIP_UMA_REPO",
     "EvaluationStats",
     "HIPOrbBackend",
     "HIPUMABackend",

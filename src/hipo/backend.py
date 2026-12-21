@@ -18,9 +18,12 @@ import torch
 
 from .geom import atomic_masses_for
 
-DEFAULT_HIP_REPO = "andreasburger/hip"
-DEFAULT_HIP_UMA_FILENAME = "hip-uma/omol25/hip-uma-dft/checkpoint.pt"
-DEFAULT_HIP_ORB_FILENAME = "hip-orb/omol25/hip-orb-dft/head.pt"
+DEFAULT_HIP_UMA_REPO = "andreasburger/HIP-UMA-OMol25"
+DEFAULT_HIP_ORB_REPO = "andreasburger/HIP-OrbMol-OMol25"
+DEFAULT_HIP_REPO_TYPE = "dataset"
+DEFAULT_HIP_REPO = DEFAULT_HIP_UMA_REPO
+DEFAULT_HIP_UMA_FILENAME = "checkpoints/hip-uma-dft/checkpoint.pt"
+DEFAULT_HIP_ORB_FILENAME = "checkpoints/hip-orb-dft/head.pt"
 
 
 @dataclass
@@ -474,9 +477,9 @@ class HIPUMABackend(ChunkedBackend):
         device: str = "cuda",
         hip_checkpoint: str | Path | None = None,
         uma_checkpoint: str | Path | None = None,
-        hip_repo_id: str = DEFAULT_HIP_REPO,
+        hip_repo_id: str = DEFAULT_HIP_UMA_REPO,
         hip_filename: str = DEFAULT_HIP_UMA_FILENAME,
-        hip_repo_type: str = "model",
+        hip_repo_type: str = DEFAULT_HIP_REPO_TYPE,
         revision: str | None = None,
         cache_dir: str | Path | None = None,
         expected_sha256: str | None = None,
@@ -488,8 +491,9 @@ class HIPUMABackend(ChunkedBackend):
     ) -> HIPUMABackend:
         """Load frozen UMA-S-1.2 + HIP-UMA head (default: hip-uma-dft, 0 E/F drift).
 
-        Auto-downloads from Hugging Face (`facebook/UMA` and `andreasburger/hip`) unless
-        local `uma_checkpoint` / `hip_checkpoint` paths are passed.
+        Auto-downloads from Hugging Face (`facebook/UMA` and dataset
+        `andreasburger/HIP-UMA-OMol25`) unless local `uma_checkpoint` or
+        `hip_checkpoint` paths are passed.
         """
         from fairchem.core.calculate import pretrained_mlip
         from fairchem.core.frozen_hip.model import FrozenHIP, parameter_hash
@@ -548,6 +552,7 @@ class HIPUMABackend(ChunkedBackend):
                 "head_readout_cutoff",
                 "head_readout_radial",
                 "head_readout_envelope_scale",
+                "head_readout_taper_fraction",
                 "head_structural_asr",
             ):
                 if opt_key in saved and saved[opt_key] is not None:
@@ -875,9 +880,9 @@ class HIPOrbBackend(ChunkedBackend):
         device: str = "cuda",
         head_checkpoint: str | Path | None = None,
         orb_weights: str | Path | None = None,
-        hip_repo_id: str = DEFAULT_HIP_REPO,
+        hip_repo_id: str = DEFAULT_HIP_ORB_REPO,
         hip_filename: str = DEFAULT_HIP_ORB_FILENAME,
-        hip_repo_type: str = "model",
+        hip_repo_type: str = DEFAULT_HIP_REPO_TYPE,
         revision: str | None = None,
         cache_dir: str | Path | None = None,
         expected_sha256: str | None = None,
@@ -888,8 +893,9 @@ class HIPOrbBackend(ChunkedBackend):
     ) -> HIPOrbBackend:
         """Load frozen OrbMol-v2 + HIP-Orb head (default: 1M `hip-orb-dft`, 0 E/F drift).
 
-        Auto-downloads OrbMol-v2 and `andreasburger/hip` (`hip-orb/omol25/hip-orb-dft/head.pt`)
-        unless local `orb_weights` / `head_checkpoint` paths are provided.
+        Auto-downloads OrbMol-v2 and dataset `andreasburger/HIP-OrbMol-OMol25`
+        (`checkpoints/hip-orb-dft/head.pt`) unless local `orb_weights` or
+        `head_checkpoint` paths are provided.
         """
         if head_checkpoint is None:
             from huggingface_hub import hf_hub_download

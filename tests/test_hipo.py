@@ -572,9 +572,12 @@ def test_chunked_backend_limits_and_hip_adapters(monkeypatch):
     assert "ase" not in sys.modules
 
     # Verify default HF checkpoint constants & HIPOrb head_config translation
-    assert hipo.DEFAULT_HIP_REPO == "andreasburger/hip"
-    assert hipo.DEFAULT_HIP_UMA_FILENAME == "hip-uma/omol25/hip-uma-dft/checkpoint.pt"
-    assert hipo.DEFAULT_HIP_ORB_FILENAME == "hip-orb/omol25/hip-orb-dft/head.pt"
+    assert hipo.DEFAULT_HIP_UMA_REPO == "andreasburger/HIP-UMA-OMol25"
+    assert hipo.DEFAULT_HIP_ORB_REPO == "andreasburger/HIP-OrbMol-OMol25"
+    assert hipo.DEFAULT_HIP_REPO_TYPE == "dataset"
+    assert hipo.DEFAULT_HIP_REPO == "andreasburger/HIP-UMA-OMol25"
+    assert hipo.DEFAULT_HIP_UMA_FILENAME == "checkpoints/hip-uma-dft/checkpoint.pt"
+    assert hipo.DEFAULT_HIP_ORB_FILENAME == "checkpoints/hip-orb-dft/head.pt"
     mapped = HIPOrbBackend._head_kwargs_from_config(
         {
             "latent_dim": 256,

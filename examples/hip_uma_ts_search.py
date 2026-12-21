@@ -5,8 +5,8 @@ Runs a ragged batch of two classic reactions on GPU:
   2. H2CO <-> H2 + CO concerted molecular elimination (4 atoms)
 
 Default DFT-calibrated frozen-backbone checkpoints (0 E/F drift):
-  - HIP-UMA: andreasburger/hip :: hip-uma/omol25/hip-uma-dft/checkpoint.pt
-  - HIP-Orb: andreasburger/hip :: hip-orb/omol25/hip-orb-dft/head.pt
+  - HIP-UMA: datasets/andreasburger/HIP-UMA-OMol25 :: checkpoints/hip-uma-dft/checkpoint.pt
+  - HIP-Orb: datasets/andreasburger/HIP-OrbMol-OMol25 :: checkpoints/hip-orb-dft/head.pt
 
 Usage:
   python examples/hip_uma_ts_search.py
